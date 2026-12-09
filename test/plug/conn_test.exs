@@ -971,6 +971,46 @@ defmodule Plug.ConnTest do
     assert {:error, :too_large, _conn} = read_part_headers(conn, length: 1_000)
   end
 
+  test "read_part_headers/2 limits the number of headers per part" do
+    make_conn = fn headers ->
+      body = "--deadbeef\r\n" <> headers <> "\r\nbody"
+
+      conn(:post, "/", body)
+      |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
+    end
+
+    ten = String.duplicate("x: y\r\n", 10)
+    assert {:ok, headers, _} = read_part_headers(make_conn.(ten))
+    assert length(headers) == 10
+    assert {:error, :too_large, _} = read_part_headers(make_conn.(ten <> "x: y\r\n"))
+
+    assert {:ok, headers, _} =
+             read_part_headers(make_conn.(ten <> "x: y\r\n"), max_headers: :infinity)
+
+    assert length(headers) == 11
+    assert {:error, :too_large, _} = read_part_headers(make_conn.(ten), max_headers: 9)
+    assert {:ok, [], _} = read_part_headers(make_conn.(""), max_headers: 0)
+    assert {:error, :too_large, _} = read_part_headers(make_conn.("x: y\r\n"), max_headers: 0)
+
+    assert {:ok, [{"x", "ab"}], _} =
+             read_part_headers(make_conn.("x: a\r\n b\r\n"), max_headers: 1)
+
+    assert_raise ArgumentError, ~r/:max_headers must be/, fn ->
+      read_part_headers(make_conn.(ten), max_headers: -1)
+    end
+  end
+
+  test "read_part_headers/2 discards empty names while counting them towards the limit" do
+    body = "--deadbeef\r\n:\r\n: value\r\nx-empty:\r\nx-value: yes\r\n\r\nbody"
+
+    conn =
+      conn(:post, "/", body)
+      |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
+
+    assert {:ok, [{"x-value", "yes"}, {"x-empty", ""}], _} = read_part_headers(conn)
+    assert {:error, :too_large, _} = read_part_headers(conn, max_headers: 3)
+  end
+
   test "read_part_headers/2 returns too_large for buffered multipart headers over the limit" do
     buffer =
       [
@@ -1018,7 +1058,7 @@ defmodule Plug.ConnTest do
   defp parse_split_headers(data, body, size) do
     {chunk, body} = String.split_at(body, size)
 
-    case :plug_multipart.parse_headers(data <> chunk, "deadbeef") do
+    case :plug_multipart.parse_headers(data <> chunk, "deadbeef", 10) do
       :more -> parse_split_headers(data <> chunk, body, size)
       {:more, rest} -> parse_split_headers(rest, body, size)
       other -> other

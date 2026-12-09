@@ -15,7 +15,7 @@
 -module(plug_multipart).
 
 %% Parsing.
--export([parse_headers/2]).
+-export([parse_headers/3]).
 -export([parse_body/2]).
 
 %% Building.
@@ -146,13 +146,13 @@ end).
 %% This function will accept input of any size, it is
 %% up to the caller to limit it if needed.
 
--spec parse_headers(binary(), binary())
+-spec parse_headers(binary(), binary(), non_neg_integer() | infinity)
   -> more | {more, binary()}
   | {ok, headers(), binary()}
-  | {done, binary()}.
+  | {done, binary()} | {error, too_large}.
 %% If the stream starts with the boundary we can make a few assumptions
 %% and quickly figure out if we got the complete list of headers.
-parse_headers(<< "--", Stream/bits >>, Boundary) ->
+parse_headers(<< "--", Stream/bits >>, Boundary, MaxHeaders) ->
   BoundarySize = byte_size(Boundary),
   case Stream of
     %% Last boundary. Return the epilogue.
@@ -165,7 +165,7 @@ parse_headers(<< "--", Stream/bits >>, Boundary) ->
         nomatch ->
           more;
         _ ->
-          before_parse_headers(Stream2)
+          before_parse_headers(Stream2, MaxHeaders)
       end;
     %% If there isn't enough to represent Boundary \r\n\r\n
     %% then we definitely don't have all the headers.
@@ -174,16 +174,16 @@ parse_headers(<< "--", Stream/bits >>, Boundary) ->
     %% Otherwise we have preamble data to skip.
     %% We still got rid of the first two misleading bytes.
     _ ->
-      skip_preamble(Stream, Boundary)
+      skip_preamble(Stream, Boundary, MaxHeaders)
   end;
 %% Otherwise we have preamble data to skip.
-parse_headers(Stream, Boundary) ->
-  skip_preamble(Stream, Boundary).
+parse_headers(Stream, Boundary, MaxHeaders) ->
+  skip_preamble(Stream, Boundary, MaxHeaders).
 
 %% We need to find the boundary and a \r\n\r\n after that.
 %% Since the boundary isn't at the start, it must be right
 %% after a \r\n too.
-skip_preamble(Stream, Boundary) ->
+skip_preamble(Stream, Boundary, MaxHeaders) ->
   case binary:match(Stream, <<"\r\n--", Boundary/bits >>) of
     %% No boundary, need more data.
     nomatch ->
@@ -211,18 +211,20 @@ skip_preamble(Stream, Boundary) ->
             nomatch ->
               {more, binary:part(Stream, Start, byte_size(Stream) - Start)};
             _ ->
-              before_parse_headers(Stream2)
+              before_parse_headers(Stream2, MaxHeaders)
           end
       end
   end.
 
-before_parse_headers(<< "\r\n\r\n", Stream/bits >>) ->
+before_parse_headers(<< "\r\n\r\n", Stream/bits >>, _) ->
   %% This indicates that there are no headers, so we can abort immediately.
   {ok, [], Stream};
-before_parse_headers(<< "\r\n", Stream/bits >>) ->
+before_parse_headers(<< "\r\n", Stream/bits >>, MaxHeaders) ->
   %% There is a line break right after the boundary, skip it.
-  parse_hd_name(Stream, [], <<>>).
+  parse_hd_name(Stream, {[], MaxHeaders}, <<>>).
 
+parse_hd_name(_, {_, 0}, _) ->
+  {error, too_large};
 parse_hd_name(<< C, Rest/bits >>, H, SoFar) ->
   case C of
     $: -> parse_hd_before_value(Rest, H, SoFar);
@@ -245,17 +247,23 @@ parse_hd_before_value(<< $\t, Rest/bits >>, H, N) ->
 parse_hd_before_value(Buffer, H, N) ->
   parse_hd_value(Buffer, H, N, <<>>).
 
-parse_hd_value(<< $\r, Rest/bits >>, Headers, Name, SoFar) ->
+parse_hd_value(<< $\r, Rest/bits >>, {Headers, Remaining}, Name, SoFar) ->
   case Rest of
     << "\n\r\n", Rest2/bits >> ->
-      {ok, [{Name, SoFar}|Headers], Rest2};
+      {ok, add_header(Name, SoFar, Headers), Rest2};
     << $\n, C, Rest2/bits >> when C =:= $\s; C =:= $\t ->
-      parse_hd_value(Rest2, Headers, Name, SoFar);
+      parse_hd_value(Rest2, {Headers, Remaining}, Name, SoFar);
     << $\n, Rest2/bits >> ->
-      parse_hd_name(Rest2, [{Name, SoFar}|Headers], <<>>)
+      parse_hd_name(Rest2, {add_header(Name, SoFar, Headers), next_header(Remaining)}, <<>>)
   end;
 parse_hd_value(<< C, Rest/bits >>, H, N, SoFar) ->
   parse_hd_value(Rest, H, N, << SoFar/binary, C >>).
+
+next_header(infinity) -> infinity;
+next_header(Remaining) -> Remaining - 1.
+
+add_header(<<>>, _, Headers) -> Headers;
+add_header(Name, Value, Headers) -> [{Name, Value}|Headers].
 
 %% @doc Parse the body of the current multipart part.
 %%

@@ -25,6 +25,9 @@ defmodule Plug.Parsers.MULTIPART do
     * `:validate_utf8` - specifies whether multipart body parts should be validated
       as utf8 binaries. It is either a boolean or a custom exception to raise
 
+    * `:max_headers` - maximum number of headers per part, defaults to `10`.
+      Set to `:infinity` to disable the limit
+
     * `:multipart_to_params` - a MFA that receives the multipart headers and the
       connection and it must return a tuple of `{:ok, params, conn}`
 
