@@ -248,6 +248,12 @@ defmodule Plug.Conn.QueryTest do
   end
 
   describe "decode_pair" do
+    test "decodes multipart parts and skips unnamed parts" do
+      pairs = [{nil, [{"x", "y"}], "ignored"}, {"a[]", [], "one"}, {"a[]", [], "two"}]
+      assert decode_pair(pairs, max_params: 3) == %{"a" => ["one", "two"]}
+      assert_raise Plug.Conn.InvalidQueryError, fn -> decode_pair(pairs, max_params: 2) end
+    end
+
     test "simple queries" do
       params = decode_pair([{"foo", "bar"}, {"baz", "bat"}])
       assert params["foo"] == "bar"

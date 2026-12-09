@@ -28,8 +28,8 @@ defmodule Plug.Parsers.MULTIPART do
     * `:max_headers` - maximum number of headers per part, defaults to `10`.
       Set to `:infinity` to disable the limit
 
-    * `:multipart_to_params` - a MFA that receives the multipart headers and the
-      connection and it must return a tuple of `{:ok, params, conn}`
+    * `:multipart_to_params` - a module implementing `decode_init/1`,
+      `decode_each/2`, and `decode_done/1`. Defaults to `Plug.Conn.Query`
 
     * `:max_params` - the maximum number of params. While the body is read,
       each part counts as one, including parts without a name and skipped
@@ -39,39 +39,26 @@ defmodule Plug.Parsers.MULTIPART do
 
   ## Multipart to params
 
-  Once all multiparts are collected, they must be converted to params and this
-  can be customized with an MFA. The default implementation of this function
-  is equivalent to:
+  The `:multipart_to_params` module receives the parser options in
+  `decode_init/1`, then each part as `{name, headers, body_or_upload}` in
+  `decode_each/2`, in request order. Its `decode_done/1` returns the params.
+  Parts without a name have a `nil` name. The default, `Plug.Conn.Query`,
+  ignores headers and unnamed parts and applies the `:max_params` option.
 
-      def multipart_to_params(parts, conn) do
-        acc =
-          for {name, _headers, body} <- Enum.reverse(parts),
-              name != nil,
-              reduce: Plug.Conn.Query.decode_init() do
-            acc -> Plug.Conn.Query.decode_each({name, body}, acc)
-          end
+  For example, to keep unnamed parts and their headers:
 
-        {:ok, Plug.Conn.Query.decode_done(acc), conn}
+      defmodule MyMultipartParams do
+        def decode_init(opts), do: Plug.Conn.Query.decode_init(opts)
+
+        def decode_each({name, headers, body}, acc) do
+          Plug.Conn.Query.decode_each({name || "_parts[]", %{headers: headers, body: body}}, acc)
+        end
+
+        def decode_done(acc), do: Plug.Conn.Query.decode_done(acc)
       end
 
-  As you can notice, it discards all multiparts without a name. If you want
-  to keep the unnamed parts, you can store all of them under a known prefix,
-  such as:
-
-      def multipart_to_params(parts, conn) do
-        acc =
-          for {name, _headers, body} <- Enum.reverse(parts),
-              name != nil,
-              reduce: Plug.Conn.Query.decode_init() do
-            acc -> Plug.Conn.Query.decode_each({name || "_parts[]", body}, acc)
-          end
-
-        {:ok, Plug.Conn.Query.decode_done(acc), conn}
-      end
-
-  The default implementation passes the `:max_params` option to
-  `Plug.Conn.Query.decode_init/1`. A custom implementation that calls
-  `Plug.Conn.Query.decode_init/0` uses the default limit instead.
+  The former MFA form is deprecated. It still receives the complete list of
+  parts in reverse request order and the connection.
 
   ## Dynamic configuration
 
@@ -100,6 +87,7 @@ defmodule Plug.Parsers.MULTIPART do
   """
 
   @behaviour Plug.Parsers
+  alias Plug.Parsers.MULTIPART.DeprecatedToParams
 
   @max_params 10_000
 
@@ -120,7 +108,8 @@ defmodule Plug.Parsers.MULTIPART do
     # Validates the :max_params option
     _ = Plug.Conn.Query.decode_init(Keyword.take(opts, [:max_params]))
     opts = Keyword.put_new(opts, :max_params, @max_params)
-    m2p = opts[:multipart_to_params] || {__MODULE__, :multipart_to_params, [opts]}
+    m2p = opts[:multipart_to_params] || Plug.Conn.Query
+    m2p = if is_tuple(m2p), do: DeprecatedToParams.init(opts), else: m2p
     {m2p, limit, opts}
   end
 
@@ -145,29 +134,24 @@ defmodule Plug.Parsers.MULTIPART do
   end
 
   @doc false
-  def multipart_to_params(acc, conn, opts) do
-    decoder = Plug.Conn.Query.decode_init(Keyword.take(opts, [:max_params]))
-
-    acc =
-      List.foldr(acc, decoder, fn
-        {nil, _headers, _body}, acc -> acc
-        {name, _headers, body}, acc -> Plug.Conn.Query.decode_each({name, body}, acc)
-      end)
-
-    {:ok, Plug.Conn.Query.decode_done(acc), conn}
+  def multipart_to_params(parts, conn, opts) do
+    decoder = Plug.Conn.Query.decode_init(opts)
+    decoder = List.foldr(parts, decoder, &Plug.Conn.Query.decode_each/2)
+    {:ok, Plug.Conn.Query.decode_done(decoder), conn}
   end
 
   ## Multipart
 
   defp parse_multipart(conn, {m2p, limit, opts}) do
+    {decoder, init_opts} = if is_tuple(m2p), do: m2p, else: {m2p, opts}
+    acc = decoder.decode_init(init_opts)
     read_result = read_part_headers(conn, limit, opts)
     max_parts = Keyword.get(opts, :max_params, @max_params)
 
-    case parse_multipart(read_result, limit, max_parts, opts, []) do
+    case parse_multipart(read_result, limit, max_parts, {decoder, opts}, acc) do
       {:ok, limit, acc, conn} ->
         if limit >= 0 do
-          {mod, fun, args} = m2p
-          apply(mod, fun, [acc, conn | args])
+          finish_multipart(decoder, acc, conn)
         else
           {:error, :too_large, conn}
         end
@@ -177,15 +161,21 @@ defmodule Plug.Parsers.MULTIPART do
     end
   end
 
-  defp parse_multipart({:ok, headers, conn}, limit, parts_left, opts, acc) when limit >= 0 do
+  defp finish_multipart(DeprecatedToParams, acc, conn),
+    do: DeprecatedToParams.decode_done(acc, conn)
+
+  defp finish_multipart(decoder, acc, conn), do: {:ok, decoder.decode_done(acc), conn}
+
+  defp parse_multipart({:ok, headers, conn}, limit, parts_left, {decoder, opts} = state, acc)
+       when limit >= 0 do
     # Count the part before reading it, so the parser stops
     # before it keeps the headers and body of too many parts.
     parts_left = count_part!(parts_left, opts)
-    {conn, limit, acc} = parse_multipart_headers(headers, conn, limit, opts, acc)
+    {conn, limit, acc} = parse_multipart_headers(headers, conn, limit, opts, decoder, acc)
 
     if limit >= 0 do
       read_result = read_part_headers(conn, limit, opts)
-      parse_multipart(read_result, limit, parts_left, opts, acc)
+      parse_multipart(read_result, limit, parts_left, state, acc)
     else
       {:ok, limit, acc, conn}
     end
@@ -217,7 +207,7 @@ defmodule Plug.Parsers.MULTIPART do
 
   defp count_part!(parts_left, _opts), do: parts_left - 1
 
-  defp parse_multipart_headers(headers, conn, limit, opts, acc) do
+  defp parse_multipart_headers(headers, conn, limit, opts, decoder, acc) do
     limit = limit - headers_size(headers)
 
     case multipart_type(headers) do
@@ -236,7 +226,7 @@ defmodule Plug.Parsers.MULTIPART do
             Plug.Conn.Utils.validate_utf8!(body, module, "multipart body")
         end
 
-        {conn, limit, [{name, headers, body} | acc]}
+        {conn, limit, decoder.decode_each({name, headers, body}, acc)}
 
       {:file, name, path, %Plug.Upload{} = uploaded} ->
         {:ok, file} = File.open(path, [:write, :binary, :delayed_write, :raw])
@@ -245,7 +235,7 @@ defmodule Plug.Parsers.MULTIPART do
           parse_multipart_file(Plug.Conn.read_part_body(conn, opts), limit, opts, file)
 
         :ok = File.close(file)
-        {conn, limit, [{name, headers, uploaded} | acc]}
+        {conn, limit, decoder.decode_each({name, headers, uploaded}, acc)}
 
       :skip ->
         {:ok, limit, conn} =

@@ -244,6 +244,9 @@ defmodule Plug.Conn.Query do
   accumulator `decoder`. The keys and values are not assumed to be
   encoded in `"x-www-form-urlencoded"`.
 
+  Multipart parts may be passed as `{key, headers, value}`. The headers are
+  ignored, and parts with a `nil` key are skipped.
+
   ## Examples
 
       iex> decoder = Plug.Conn.Query.decode_init()
@@ -253,7 +256,7 @@ defmodule Plug.Conn.Query do
       %{"baz" => "bat", "foo" => "bar"}
 
   """
-  @spec decode_each({term(), term()}, decoder()) :: decoder()
+  @spec decode_each({binary(), term()} | {binary() | nil, term(), term()}, decoder()) :: decoder()
   def decode_each(pair, decoder)
 
   def decode_each({"", value}, {map, count, max}) do
@@ -285,6 +288,9 @@ defmodule Plug.Conn.Query do
 
     insert_keys(keys, value, map, count, max)
   end
+
+  def decode_each({nil, _headers, _value}, decoder), do: decoder
+  def decode_each({key, _headers, value}, decoder), do: decode_each({key, value}, decoder)
 
   defp split_keys(<<?], ?[, rest::binary>>, binary, current_pos, start_pos, level, acc, count) do
     count = count + 1

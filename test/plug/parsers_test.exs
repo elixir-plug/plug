@@ -16,6 +16,17 @@ defmodule Plug.ParsersTest do
     end
   end
 
+  defmodule StreamingMultipart do
+    def decode_init(opts), do: {Keyword.fetch!(opts, :test_pid), []}
+
+    def decode_each(part, {pid, parts}) do
+      send(pid, {:multipart_part, part})
+      {pid, [part | parts]}
+    end
+
+    def decode_done({_pid, parts}), do: %{"parts" => Enum.reverse(parts)}
+  end
+
   defmodule NextParser do
     @behaviour Plug.Parsers
     def init(opts), do: opts
@@ -260,10 +271,18 @@ defmodule Plug.ParsersTest do
     ------w58EW1cEpjzydSCq--\r
     """
 
-    %{params: params} =
-      conn(:post, "/", multipart)
-      |> put_req_header("content-type", "multipart/mixed; boundary=----w58EW1cEpjzydSCq")
-      |> parse(multipart_to_params: {__MODULE__, :multipart_to_params, []})
+    output =
+      ExUnit.CaptureIO.capture_io(:stderr, fn ->
+        %{params: params} =
+          conn(:post, "/", multipart)
+          |> put_req_header("content-type", "multipart/mixed; boundary=----w58EW1cEpjzydSCq")
+          |> parse(multipart_to_params: {__MODULE__, :multipart_to_params, []})
+
+        send(self(), {:legacy_params, params})
+      end)
+
+    assert output =~ ":multipart_to_params as an MFA is deprecated"
+    assert_received {:legacy_params, params}
 
     assert params["name"].headers == [{"content-disposition", "form-data; name=\"name\""}]
     assert params["name"].body == "hello"
@@ -275,6 +294,21 @@ defmodule Plug.ParsersTest do
     assert part2.headers == [{"x-my-foo", "bar"}, {"content-type", "application/octet-stream"}]
     assert part3.body == "No content-type? No problem!"
     assert part3.headers == []
+  end
+
+  test "multipart passes parts and options to the streaming converter in request order" do
+    body =
+      "--b\r\ncontent-disposition: form-data; name=\"a\"\r\nx-test: yes\r\n\r\none\r\n--b\r\n\r\ntwo\r\n--b--\r\n"
+
+    conn =
+      conn(:post, "/", body)
+      |> put_req_header("content-type", "multipart/mixed; boundary=b")
+      |> parse(multipart_to_params: StreamingMultipart, test_pid: self())
+
+    assert_received {:multipart_part, {"a", headers, "one"}}
+    assert {"x-test", "yes"} in headers
+    assert_received {:multipart_part, {nil, [], "two"}}
+    assert [{"a", ^headers, "one"}, {nil, [], "two"}] = conn.body_params["parts"]
   end
 
   test "multipart limits headers per part and accepts infinity" do
