@@ -277,6 +277,18 @@ defmodule Plug.ParsersTest do
     assert part3.headers == []
   end
 
+  test "multipart limits headers per part and accepts infinity" do
+    body = "--deadbeef\r\n" <> String.duplicate("x: y\r\n", 11) <> "\r\nbody\r\n--deadbeef--\r\n"
+
+    make_conn = fn ->
+      conn(:post, "/", body)
+      |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
+    end
+
+    assert_raise Plug.Parsers.RequestTooLargeError, fn -> parse(make_conn.()) end
+    assert %Plug.Conn{} = parse(make_conn.(), max_headers: :infinity)
+  end
+
   test "validates utf8 in multipart body" do
     latin1_binary = :unicode.characters_to_binary(~c"hello©", :utf8, :latin1)
 

@@ -1200,8 +1200,8 @@ defmodule Plug.Conn do
 
   It returns `{:ok, headers, conn}` with the headers,
   `{:error, :too_large, conn}` if the current multipart header block
-  exceeds the configured `:length`, or `{:done, conn}` if there are
-  no more parts.
+  exceeds the configured `:length` or `:max_headers`, or `{:done, conn}`
+  if there are no more parts.
 
   Once `read_part_headers/2` is invoked, you may call
   `read_part_body/2` to read the body associated to the headers.
@@ -1219,6 +1219,8 @@ defmodule Plug.Conn do
       underlying socket to fill the chunk, defaults to `64_000` bytes
     * `:read_timeout` - sets the timeout for each socket read, defaults to
       `5_000` milliseconds
+    * `:max_headers` - maximum number of headers in a part, defaults to `10`.
+      Set to `:infinity` to disable the limit
 
   > #### Request length {: .warning}
   >
@@ -1229,6 +1231,15 @@ defmodule Plug.Conn do
   @spec read_part_headers(t, Keyword.t()) ::
           {:ok, headers, t} | {:error, :too_large, t} | {:done, t}
   def read_part_headers(%Conn{adapter: {adapter, state}} = conn, opts \\ []) do
+    case Keyword.get(opts, :max_headers, 10) do
+      max when (is_integer(max) and max >= 0) or max == :infinity ->
+        :ok
+
+      other ->
+        raise ArgumentError,
+              ":max_headers must be a non-negative integer or :infinity, got: #{inspect(other)}"
+    end
+
     case init_multipart(conn) do
       {boundary, buffer} ->
         opts = opts ++ [length: 64_000, read_length: 64_000, read_timeout: 5000]
@@ -1244,7 +1255,10 @@ defmodule Plug.Conn do
   # `skipped` counts the preamble bytes discarded so far,
   # so `:length` bounds everything consumed, not only the last chunk.
   defp read_part_headers(conn, data, length, boundary, adapter, state, opts, skipped) do
-    case :plug_multipart.parse_headers(data, boundary) do
+    case :plug_multipart.parse_headers(data, boundary, Keyword.get(opts, :max_headers, 10)) do
+      {:error, :too_large} ->
+        {:error, :too_large, store_multipart(conn, {boundary, data}, adapter, state)}
+
       {:ok, _headers, rest} when skipped + byte_size(data) - byte_size(rest) > length ->
         {:error, :too_large, store_multipart(conn, {boundary, rest}, adapter, state)}
 
