@@ -546,7 +546,7 @@ defmodule Plug.ParsersTest do
     assert Plug.Exception.status(exception) == 413
   end
 
-  test "raises when multipart bodies exceed the binary length" do
+  test "raises when multipart bodies exceed the length despite the file length" do
     body = String.duplicate("a", 1_000)
 
     multipart =
@@ -561,13 +561,13 @@ defmodule Plug.ParsersTest do
 
     exception =
       assert_raise Plug.Parsers.RequestTooLargeError, ~r/the request is too large/, fn ->
-        parse(conn, length: 10_000, binary_length: 500)
+        parse(conn, length: 500, file_length: 10_000)
       end
 
     assert Plug.Exception.status(exception) == 413
   end
 
-  test "raises when multipart bodies together exceed the binary length" do
+  test "raises when multipart bodies together exceed the length despite the file length" do
     body = String.duplicate("a", 480)
 
     multipart =
@@ -579,11 +579,11 @@ defmodule Plug.ParsersTest do
     assert_raise Plug.Parsers.RequestTooLargeError, ~r/the request is too large/, fn ->
       conn(:post, "/", multipart)
       |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
-      |> parse(length: 10_000, binary_length: 1_000)
+      |> parse(length: 1_000, file_length: 10_000)
     end
   end
 
-  test "multipart files do not count towards the binary length" do
+  test "multipart files count only towards the file length" do
     contents = String.duplicate("a", 5_000)
 
     multipart =
@@ -595,13 +595,13 @@ defmodule Plug.ParsersTest do
     %{params: params} =
       conn(:post, "/", multipart)
       |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
-      |> parse(length: 10_000, binary_length: 500)
+      |> parse(length: 500, file_length: 10_000)
 
     assert File.read!(params["file"].path) == contents
     assert params["x"] == "abc"
   end
 
-  test "raises when multipart file headers exceed the binary length" do
+  test "raises when multipart file headers exceed the length despite the file length" do
     multipart =
       "--deadbeef\r\ncontent-disposition: form-data; name=\"file\"; filename=\"foo.txt\"\r\n" <>
         "x-large: " <> String.duplicate("a", 1_000) <> "\r\n\r\nabc\r\n--deadbeef--\r\n"
@@ -609,11 +609,11 @@ defmodule Plug.ParsersTest do
     assert_raise Plug.Parsers.RequestTooLargeError, ~r/the request is too large/, fn ->
       conn(:post, "/", multipart)
       |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
-      |> parse(length: 10_000, binary_length: 500)
+      |> parse(length: 500, file_length: 10_000)
     end
   end
 
-  test "raises when multipart files exceed the length despite the binary length" do
+  test "raises when multipart files exceed the file length" do
     multipart =
       "--deadbeef\r\ncontent-disposition: form-data; name=\"file\"; filename=\"foo.txt\"\r\n\r\n" <>
         String.duplicate("a", 5_000) <> "\r\n--deadbeef--\r\n"
@@ -621,7 +621,7 @@ defmodule Plug.ParsersTest do
     assert_raise Plug.Parsers.RequestTooLargeError, ~r/the request is too large/, fn ->
       conn(:post, "/", multipart)
       |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
-      |> parse(length: 1_000, binary_length: 100_000)
+      |> parse(file_length: 1_000)
     end
   end
 

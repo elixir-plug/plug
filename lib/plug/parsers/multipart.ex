@@ -7,8 +7,10 @@ defmodule Plug.Parsers.MULTIPART do
   All options supported by `Plug.Conn.read_body/2` are also supported here.
   They are repeated here for convenience:
 
-    * `:length` - sets the maximum number of bytes to read from the request,
-      defaults to 8_000_000 bytes
+    * `:length` - sets the maximum number of bytes kept in memory: the bodies
+      of parts without a filename plus the headers of every part. Defaults to
+      8_000_000 bytes. Unless `:file_length` is given, it also limits the whole
+      request
 
     * `:read_length` - sets the amount of bytes to read at one time from the
       underlying socket to fill the chunk, defaults to 1_000_000 bytes
@@ -22,12 +24,11 @@ defmodule Plug.Parsers.MULTIPART do
   Besides the options supported by `Plug.Conn.read_body/2`, the multipart parser
   also checks for:
 
-    * `:binary_length` - sets the maximum number of bytes buffered in memory:
-      the bodies of parts without a filename plus the headers of every part.
-      Defaults to the value of `:length`. Parts with a filename are written to
-      disk and count only towards `:length`, so setting this lower than `:length`
-      accepts large file uploads without letting other parts buffer as much in
-      memory
+    * `:file_length` - sets the maximum number of bytes to read from the
+      request, including parts with a filename, which are written to disk
+      rather than kept in memory. Defaults to the value of `:length`. Raise it
+      instead of `:length` to accept large file uploads without letting other
+      parts take as much memory
 
     * `:validate_utf8` - specifies whether multipart body parts should be validated
       as utf8 binaries. It is either a boolean or a custom exception to raise
@@ -100,7 +101,7 @@ defmodule Plug.Parsers.MULTIPART do
     # Remove the length from options as it would attempt
     # to eagerly read the body on the limit value.
     {limit, opts} = Keyword.pop(opts, :length, 8_000_000)
-    {binary_limit, opts} = Keyword.pop(opts, :binary_length, limit)
+    {file_limit, opts} = Keyword.pop(opts, :file_length, limit)
 
     # The read length is now our effective length per call.
     {read_length, opts} = Keyword.pop(opts, :read_length, 1_000_000)
@@ -110,12 +111,12 @@ defmodule Plug.Parsers.MULTIPART do
       raise ":length option for Plug.Parsers.MULTIPART must be an integer"
     end
 
-    unless is_integer(binary_limit) do
-      raise ":binary_length option for Plug.Parsers.MULTIPART must be an integer"
+    unless is_integer(file_limit) do
+      raise ":file_length option for Plug.Parsers.MULTIPART must be an integer"
     end
 
     m2p = opts[:multipart_to_params] || {__MODULE__, :multipart_to_params, [opts]}
-    {m2p, limit, binary_limit, opts}
+    {m2p, file_limit, limit, opts}
   end
 
   @impl true
@@ -151,12 +152,12 @@ defmodule Plug.Parsers.MULTIPART do
 
   ## Multipart
 
-  defp parse_multipart(conn, {m2p, limit, binary_limit, opts}) do
-    read_result = read_part_headers(conn, limit, binary_limit, opts)
+  defp parse_multipart(conn, {m2p, file_limit, limit, opts}) do
+    read_result = read_part_headers(conn, file_limit, limit, opts)
 
-    case parse_multipart(read_result, limit, binary_limit, opts, []) do
-      {:ok, limit, binary_limit, acc, conn} ->
-        if limit >= 0 and binary_limit >= 0 do
+    case parse_multipart(read_result, file_limit, limit, opts, []) do
+      {:ok, file_limit, limit, acc, conn} ->
+        if file_limit >= 0 and limit >= 0 do
           {mod, fun, args} = m2p
           apply(mod, fun, [acc, conn | args])
         else
@@ -168,40 +169,40 @@ defmodule Plug.Parsers.MULTIPART do
     end
   end
 
-  defp parse_multipart({:ok, headers, conn}, limit, binary_limit, opts, acc)
-       when limit >= 0 and binary_limit >= 0 do
-    {conn, limit, binary_limit, acc} =
-      parse_multipart_headers(headers, conn, limit, binary_limit, opts, acc)
+  defp parse_multipart({:ok, headers, conn}, file_limit, limit, opts, acc)
+       when file_limit >= 0 and limit >= 0 do
+    {conn, file_limit, limit, acc} =
+      parse_multipart_headers(headers, conn, file_limit, limit, opts, acc)
 
-    if limit >= 0 and binary_limit >= 0 do
-      read_result = read_part_headers(conn, limit, binary_limit, opts)
-      parse_multipart(read_result, limit, binary_limit, opts, acc)
+    if file_limit >= 0 and limit >= 0 do
+      read_result = read_part_headers(conn, file_limit, limit, opts)
+      parse_multipart(read_result, file_limit, limit, opts, acc)
     else
-      {:ok, limit, binary_limit, acc, conn}
+      {:ok, file_limit, limit, acc, conn}
     end
   end
 
-  defp parse_multipart({:error, :too_large, conn}, _limit, _binary_limit, _opts, _acc) do
+  defp parse_multipart({:error, :too_large, conn}, _file_limit, _limit, _opts, _acc) do
     {:error, :too_large, conn}
   end
 
-  defp parse_multipart({:ok, _headers, conn}, limit, binary_limit, _opts, acc) do
-    {:ok, limit, binary_limit, acc, conn}
+  defp parse_multipart({:ok, _headers, conn}, file_limit, limit, _opts, acc) do
+    {:ok, file_limit, limit, acc, conn}
   end
 
-  defp parse_multipart({:done, conn}, limit, binary_limit, _opts, acc) do
-    {:ok, limit, binary_limit, acc, conn}
+  defp parse_multipart({:done, conn}, file_limit, limit, _opts, acc) do
+    {:ok, file_limit, limit, acc, conn}
   end
 
-  defp parse_multipart_headers(headers, conn, limit, binary_limit, opts, acc) do
+  defp parse_multipart_headers(headers, conn, file_limit, limit, opts, acc) do
     # Headers are read into memory, so they count towards both limits.
     headers_size = headers_size(headers)
+    file_limit = file_limit - headers_size
     limit = limit - headers_size
-    binary_limit = binary_limit - headers_size
 
     case multipart_type(headers) do
       {:binary, name} ->
-        budget = min(limit, binary_limit)
+        budget = min(file_limit, limit)
 
         {:ok, left, body, conn} =
           parse_multipart_body(Plug.Conn.read_part_body(conn, opts), budget, opts, "")
@@ -218,22 +219,22 @@ defmodule Plug.Parsers.MULTIPART do
         end
 
         used = budget - left
-        {conn, limit - used, binary_limit - used, [{name, headers, body} | acc]}
+        {conn, file_limit - used, limit - used, [{name, headers, body} | acc]}
 
       {:file, name, path, %Plug.Upload{} = uploaded} ->
         {:ok, file} = File.open(path, [:write, :binary, :delayed_write, :raw])
 
-        {:ok, limit, conn} =
-          parse_multipart_file(Plug.Conn.read_part_body(conn, opts), limit, opts, file)
+        {:ok, file_limit, conn} =
+          parse_multipart_file(Plug.Conn.read_part_body(conn, opts), file_limit, opts, file)
 
         :ok = File.close(file)
-        {conn, limit, binary_limit, [{name, headers, uploaded} | acc]}
+        {conn, file_limit, limit, [{name, headers, uploaded} | acc]}
 
       :skip ->
-        {:ok, limit, conn} =
-          parse_multipart_skip(Plug.Conn.read_part_body(conn, opts), limit, opts)
+        {:ok, file_limit, conn} =
+          parse_multipart_skip(Plug.Conn.read_part_body(conn, opts), file_limit, opts)
 
-        {conn, limit, binary_limit, acc}
+        {conn, file_limit, limit, acc}
     end
   end
 
@@ -361,8 +362,8 @@ defmodule Plug.Parsers.MULTIPART do
     end)
   end
 
-  defp read_part_headers(conn, limit, binary_limit, opts) do
-    headers_length = limit |> min(binary_limit) |> min(Keyword.fetch!(opts, :length))
+  defp read_part_headers(conn, file_limit, limit, opts) do
+    headers_length = file_limit |> min(limit) |> min(Keyword.fetch!(opts, :length))
     Plug.Conn.read_part_headers(conn, Keyword.put(opts, :length, headers_length))
   end
 end

@@ -144,24 +144,17 @@ defmodule Plug.Parsers do
            length: 20_000_000
 
   However, the above will increase the maximum length of all request
-  types. If you want to increase the limit only for multipart requests
-  (which is typically the ones used for file uploads), you can do:
+  types. If you want to increase the limit only for file uploads, you
+  can do:
 
       plug Plug.Parsers,
            parsers: [
              :urlencoded,
-             {:multipart, length: 20_000_000} # Increase to 20MB max upload
+             {:multipart, file_length: 20_000_000} # Increase to 20MB max upload
            ]
 
-  Multipart parts without a filename are kept in memory, so the above also
-  lets a single form field take up to 20MB. To keep a lower limit for them,
-  also give `:binary_length`:
-
-      plug Plug.Parsers,
-           parsers: [
-             :urlencoded,
-             {:multipart, length: 20_000_000, binary_length: 1_000_000}
-           ]
+  Multipart parts without a filename are kept in memory, so they remain
+  limited by `:length`.
 
   ## Built-in parsers
 
