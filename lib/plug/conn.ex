@@ -1100,6 +1100,9 @@ defmodule Plug.Conn do
     * `:validate_utf8` - boolean that tells whether or not to validate the keys and
       values of the decoded query string are UTF-8 encoded. Defaults to `true`.
 
+    * `:max_params` - the maximum number of params, see the "Limits" section of
+      `Plug.Conn.Query`. Use `:infinity` to disable the limit. Defaults to `10_000`.
+
   """
   @spec fetch_query_params(t, Keyword.t()) :: t
   def fetch_query_params(conn, opts \\ [])
@@ -1119,8 +1122,7 @@ defmodule Plug.Conn do
       Plug.Conn.Query.decode(
         query_string,
         %{},
-        Plug.Conn.InvalidQueryError,
-        Keyword.get(opts, :validate_utf8, true)
+        Keyword.take(opts, [:validate_utf8, :max_params])
       )
 
     case params do

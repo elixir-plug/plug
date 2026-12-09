@@ -98,6 +98,15 @@ defmodule Plug.Parsers do
     * `:validate_utf8` - boolean that tells whether or not we want to
         validate that parsed binaries are utf8 strings.
 
+    * `:max_params` - the maximum number of params in the query string and in
+      urlencoded and multipart bodies. Defaults to `10_000`. See the "Limits"
+      section of `Plug.Conn.Query` for how params are counted. Multipart
+      bodies also count each part, see `Plug.Parsers.MULTIPART`.
+
+    * `:max_parse_heap_size` - the maximum heap size, in words, for decoding large
+      JSON bodies. Defaults to `4_000_000`. See the "Limiting memory usage"
+      section of `Plug.Parsers.JSON`.
+
     * `:body_reader` - an optional replacement (or wrapper) for
       `Plug.Conn.read_body/2` to provide a function that gives access to the
       raw body before it is parsed and discarded. It is in the standard format
@@ -152,6 +161,43 @@ defmodule Plug.Parsers do
              :urlencoded,
              {:multipart, length: 20_000_000} # Increase to 20MB max upload
            ]
+
+  ## Limits
+
+  Request bodies and query strings are limited both in size and in the work
+  needed to parse them:
+
+    * `:length` - the size of the body in bytes. Defaults to `8_000_000`
+      bytes, and to `1_000_000` bytes for urlencoded bodies. Exceeding it
+      raises `Plug.Parsers.RequestTooLargeError` (413)
+
+    * `:query_string_length` - the size of the query string in bytes.
+      Defaults to `1_000_000` bytes
+
+    * `:max_params` - the number of params in the query string and in
+      urlencoded and multipart bodies. Defaults to `10_000`. Exceeding it
+      results in a 400 error. See the "Limits" section of `Plug.Conn.Query`
+
+    * `:max_parse_heap_size` - the memory, in words, used to decode large JSON
+      bodies. Defaults to `4_000_000` (32MB on 64-bit systems). Exceeding it
+      raises `Plug.Parsers.RequestTooLargeError` (413). See the "Limiting
+      memory usage" section of `Plug.Parsers.JSON`
+
+  The defaults suit typical forms and APIs. To accept more, raise a limit for
+  the parser that needs it rather than for all parsers:
+
+      plug Plug.Parsers,
+           parsers: [
+             :urlencoded,
+             {:multipart, length: 20_000_000, max_params: 50_000},
+             {:json, max_parse_heap_size: 20_000_000}
+           ],
+           json_decoder: Jason
+
+  The query string always uses the `:max_params` given to `Plug.Parsers`
+  itself. Outside of `Plug.Parsers`, pass `:max_params` to
+  `Plug.Conn.fetch_query_params/2`, `Plug.Conn.Query.decode/3` or
+  `Plug.Conn.Query.decode_init/1`.
 
   ## Built-in parsers
 
@@ -255,13 +301,18 @@ defmodule Plug.Parsers do
     {parsers, opts} = Keyword.pop(opts, :parsers)
     {pass, opts} = Keyword.pop(opts, :pass, [])
     {query_string_length, opts} = Keyword.pop(opts, :query_string_length, 1_000_000)
-    validate_utf8 = Keyword.get(opts, :validate_utf8, true)
+
+    query_opts =
+      [length: query_string_length] ++ Keyword.take(opts, [:validate_utf8, :max_params])
+
+    # Validates the :max_params option used for the query string
+    _ = Plug.Conn.Query.decode_init(Keyword.take(opts, [:max_params]))
 
     unless parsers do
       raise ArgumentError, "Plug.Parsers expects a set of parsers to be given in :parsers"
     end
 
-    {convert_parsers(parsers, opts), pass, query_string_length, validate_utf8}
+    {convert_parsers(parsers, opts), pass, query_opts}
   end
 
   defp convert_parsers(parsers, root_opts) do
@@ -288,73 +339,50 @@ defmodule Plug.Parsers do
   @impl true
   def call(%{method: method, body_params: %Plug.Conn.Unfetched{}} = conn, options)
       when method in @methods do
-    {parsers, pass, query_string_length, validate_utf8} = options
+    {parsers, pass, query_opts} = options
     %{req_headers: req_headers} = conn
-
-    conn =
-      Conn.fetch_query_params(conn,
-        length: query_string_length,
-        validate_utf8: validate_utf8
-      )
+    conn = Conn.fetch_query_params(conn, query_opts)
 
     case List.keyfind(req_headers, "content-type", 0) do
       {"content-type", ct} ->
         case Conn.Utils.content_type(ct) do
           {:ok, type, subtype, params} ->
-            reduce(
-              conn,
-              parsers,
-              type,
-              subtype,
-              params,
-              pass,
-              query_string_length,
-              validate_utf8
-            )
+            reduce(conn, parsers, type, subtype, params, pass, query_opts)
 
           :error ->
-            reduce(conn, parsers, ct, "", %{}, pass, query_string_length, validate_utf8)
+            reduce(conn, parsers, ct, "", %{}, pass, query_opts)
         end
 
       _ ->
-        {conn, params} = merge_params(conn, %{}, query_string_length, validate_utf8)
+        {conn, params} = merge_params(conn, %{}, query_opts)
 
         %{conn | params: params, body_params: %{}}
     end
   end
 
-  def call(%{body_params: body_params} = conn, {_, _, query_string_length, validate_utf8}) do
+  def call(%{body_params: body_params} = conn, {_, _, query_opts}) do
     body_params = make_empty_if_unfetched(body_params)
-    {conn, params} = merge_params(conn, body_params, query_string_length, validate_utf8)
+    {conn, params} = merge_params(conn, body_params, query_opts)
     %{conn | params: params, body_params: body_params}
   end
 
-  defp reduce(
-         conn,
-         [{parser, options} | rest],
-         type,
-         subtype,
-         params,
-         pass,
-         query_string_length,
-         validate_utf8
-       ) do
+  defp reduce(conn, [{parser, options} | rest], type, subtype, params, pass, query_opts) do
     case parser.parse(conn, type, subtype, params, options) do
       {:ok, body, conn} ->
-        {conn, params} = merge_params(conn, body, query_string_length, validate_utf8)
+        {conn, params} = merge_params(conn, body, query_opts)
         %{conn | params: params, body_params: body}
 
       {:next, conn} ->
-        reduce(conn, rest, type, subtype, params, pass, query_string_length, validate_utf8)
+        reduce(conn, rest, type, subtype, params, pass, query_opts)
 
       {:error, :too_large, _conn} ->
         raise RequestTooLargeError
     end
   end
 
-  defp reduce(conn, [], type, subtype, _params, pass, query_string_length, validate_utf8) do
+  defp reduce(conn, [], type, subtype, _params, pass, query_opts) do
     if accepted_mime?(type, subtype, pass) do
-      {conn, params} = merge_params(conn, %{}, query_string_length, validate_utf8)
+      {conn, params} = merge_params(conn, %{}, query_opts)
       %{conn | params: params}
     else
       raise UnsupportedMediaTypeError, media_type: "#{type}/#{subtype}"
@@ -367,15 +395,10 @@ defmodule Plug.Parsers do
   defp accepted_mime?(type, subtype, pass),
     do: "#{type}/#{subtype}" in pass || "#{type}/*" in pass
 
-  defp merge_params(conn, body_params, query_string_length, validate_utf8) do
+  defp merge_params(conn, body_params, query_opts) do
     %{params: params, path_params: path_params} = conn
     params = make_empty_if_unfetched(params)
-
-    conn =
-      Plug.Conn.fetch_query_params(conn,
-        length: query_string_length,
-        validate_utf8: validate_utf8
-      )
+    conn = Plug.Conn.fetch_query_params(conn, query_opts)
 
     {conn,
      conn.query_params

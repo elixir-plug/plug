@@ -16,6 +16,12 @@ defmodule Plug.ParsersTest do
     end
   end
 
+  defmodule NextParser do
+    @behaviour Plug.Parsers
+    def init(opts), do: opts
+    def parse(conn, _type, _subtype, _params, _opts), do: {:next, conn}
+  end
+
   def parse(conn, opts \\ []) do
     opts = Keyword.put_new(opts, :parsers, [Plug.Parsers.URLENCODED, Plug.Parsers.MULTIPART])
     Plug.Parsers.call(conn, Plug.Parsers.init(opts))
@@ -544,6 +550,170 @@ defmodule Plug.ParsersTest do
       end
 
     assert Plug.Exception.status(exception) == 413
+  end
+
+  describe "max_params" do
+    defp multipart_parts(names) do
+      Enum.map_join(names, fn
+        nil -> "--deadbeef\r\n\r\n\r\n"
+        name -> "--deadbeef\r\ncontent-disposition: form-data; name=\"#{name}\"\r\n\r\nv\r\n"
+      end) <> "--deadbeef--\r\n"
+    end
+
+    defp parse_multipart(body, opts) do
+      conn(:post, "/", body)
+      |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
+      |> parse(opts)
+    end
+
+    defp parse_urlencoded(body, opts) do
+      conn(:post, "/", body)
+      |> put_req_header("content-type", "application/x-www-form-urlencoded")
+      |> parse(opts)
+    end
+
+    test "limits url encoded bodies to 10_000 params by default" do
+      body = Enum.map_join(1..10_000, "&", &"k#{&1}=v")
+      assert map_size(parse_urlencoded(body, []).body_params) == 10_000
+
+      exception =
+        assert_raise Plug.Conn.InvalidQueryError, ~r/maximum number of query params/, fn ->
+          parse_urlencoded(body <> "&k=v", [])
+        end
+
+      assert Plug.Exception.status(exception) == 400
+    end
+
+    test "limits url encoded bodies with root and parser options" do
+      assert parse_urlencoded("a[b]=1&c=2", max_params: 3).params == %{
+               "a" => %{"b" => "1"},
+               "c" => "2"
+             }
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        parse_urlencoded("a[b]=1&c=2", max_params: 2)
+      end
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        parse_urlencoded("a[b]=1&c=2",
+          parsers: [{Plug.Parsers.URLENCODED, max_params: 2}],
+          max_params: 3
+        )
+      end
+    end
+
+    test "limits query strings" do
+      assert parse(conn(:post, "/?a=1&b=2"), max_params: 2).query_params == %{
+               "a" => "1",
+               "b" => "2"
+             }
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        parse(conn(:post, "/?a=1&b=2&c=3"), max_params: 2)
+      end
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        parse(conn(:get, "/?a=1&b=2&c=3"), max_params: 2)
+      end
+    end
+
+    test "limits multipart bodies to 10_000 parts by default" do
+      body = multipart_parts(Enum.map(1..10_000, &"k#{&1}"))
+      assert map_size(parse_multipart(body, []).body_params) == 10_000
+
+      body = multipart_parts([nil | Enum.map(1..10_000, &"k#{&1}")])
+
+      exception =
+        assert_raise Plug.Parsers.ParseError,
+                     ~r/maximum number of multipart parts is 10000/,
+                     fn ->
+                       parse_multipart(body, [])
+                     end
+
+      assert %Plug.Conn.InvalidQueryError{} = exception.exception
+      assert Plug.Exception.status(exception) == 400
+    end
+
+    test "counts multipart parts without a name and skipped file parts" do
+      skipped =
+        "--deadbeef\r\ncontent-disposition: form-data; name=\"f\"; filename=\"\"\r\n\r\n\r\n"
+
+      body = multipart_parts([nil, nil, "a"])
+      assert parse_multipart(body, max_params: 3).body_params == %{"a" => "v"}
+
+      assert_raise Plug.Parsers.ParseError, ~r/maximum number of multipart parts is 2/, fn ->
+        parse_multipart(body, max_params: 2)
+      end
+
+      assert_raise Plug.Parsers.ParseError, ~r/maximum number of multipart parts is 1/, fn ->
+        parse_multipart(skipped <> multipart_parts(["a"]), max_params: 1)
+      end
+    end
+
+    test "limits params decoded from multipart names" do
+      body = multipart_parts(["a[b][c]", "a[b][d]"])
+
+      assert parse_multipart(body, max_params: 4).body_params == %{
+               "a" => %{"b" => %{"c" => "v", "d" => "v"}}
+             }
+
+      assert_raise Plug.Parsers.ParseError, ~r/maximum number of query params is 3/, fn ->
+        parse_multipart(body, max_params: 3)
+      end
+    end
+
+    test "limits multipart bodies with parser options" do
+      body = multipart_parts(["a", "b", "c"])
+
+      assert_raise Plug.Parsers.ParseError, ~r/maximum number of multipart parts is 2/, fn ->
+        parse_multipart(body, parsers: [{Plug.Parsers.MULTIPART, max_params: 2}], max_params: 3)
+      end
+    end
+
+    test "accepts parser options in the atom form" do
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        parse_urlencoded("a[b]=1&c=2", parsers: [{:urlencoded, max_params: 2}])
+      end
+
+      assert_raise Plug.Parsers.ParseError, ~r/maximum number of multipart parts is 2/, fn ->
+        parse_multipart(multipart_parts(["a", "b", "c"]), parsers: [{:multipart, max_params: 2}])
+      end
+    end
+
+    test "limits query strings with the Plug.Parsers option, not with parser options" do
+      conn =
+        conn(:post, "/?a=1&b=2&c=3", "x=1")
+        |> put_req_header("content-type", "application/x-www-form-urlencoded")
+
+      assert parse(conn, parsers: [{:urlencoded, max_params: 2}]).params ==
+               %{"a" => "1", "b" => "2", "c" => "3", "x" => "1"}
+
+      assert_raise Plug.Conn.InvalidQueryError, ~r/maximum number of query params is 2/, fn ->
+        parse(conn, parsers: [{:urlencoded, max_params: 10}], max_params: 2)
+      end
+    end
+
+    test "does not limit params with max_params: :infinity" do
+      body = Enum.map_join(1..10_001, "&", &"k#{&1}=v")
+      assert map_size(parse_urlencoded(body, max_params: :infinity).body_params) == 10_001
+
+      body = multipart_parts(Enum.map(1..10_001, &"k#{&1}"))
+      assert map_size(parse_multipart(body, max_params: :infinity).body_params) == 10_001
+    end
+
+    test "raises on invalid max_params" do
+      message = ":max_params must be a non-negative integer or :infinity, got: \"10\""
+
+      for parsers <- [[:urlencoded], [:multipart], [NextParser]] do
+        assert_raise ArgumentError, message, fn ->
+          Plug.Parsers.init(parsers: parsers, max_params: "10")
+        end
+      end
+
+      assert_raise ArgumentError, message, fn ->
+        Plug.Parsers.init(parsers: [{:multipart, max_params: "10"}])
+      end
+    end
   end
 
   test "raises when request cannot be processed" do

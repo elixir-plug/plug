@@ -24,16 +24,72 @@ defmodule Plug.Parsers.JSON do
 
   The option `:nest_all_json`, when true, specifies all parsed JSON (including maps)
   are parsed into a `"_json"` key.
+
+  The option `:max_parse_heap_size` limits the memory used to decode large
+  bodies, see the next section.
+
+  ## Limiting memory usage
+
+  Decoded JSON can need much more memory than the body itself. Dense JSON
+  documents commonly need 10 to 20 times their size while they are decoded,
+  and crafted documents can need more.
+
+  To bound this memory, bodies larger than `:max_parse_heap_size` divided by
+  16 bytes are decoded in a separate process. The heap of that process is
+  limited to `:max_parse_heap_size` words. If decoding needs more, the process
+  is killed and `Plug.Parsers.RequestTooLargeError` is raised. Smaller bodies are decoded in
+  the request process, which avoids starting a process for each request.
+
+  `:max_parse_heap_size` defaults to `4_000_000` words, which is 32MB on 64-bit
+  systems. This is in line with the memory used by urlencoded and multipart
+  bodies at their default `:max_params` limit, and it accepts dense JSON
+  documents of about 2MB. Bodies up to 250_000 bytes are decoded in the
+  request process.
+
+  To accept larger dense documents, raise `:max_parse_heap_size` to about
+  2_500_000 words per megabyte of JSON, and `:length` to the largest body
+  you accept. You can do so for JSON requests only:
+
+      plug Plug.Parsers,
+           parsers: [:urlencoded, {:json, length: 20_000_000, max_parse_heap_size: 50_000_000}],
+           json_decoder: Jason
+
+  Use `:infinity` to decode all bodies in the request process without a limit.
+
+  Because large bodies are decoded in a separate process, a custom
+  `:json_decoder` must not depend on the calling process, for example on its
+  process dictionary.
   """
 
   @behaviour Plug.Parsers
+
+  @max_parse_heap_size 4_000_000
+
+  # The decoding process starts with a heap of 2 bytes per body byte (1 word
+  # per 4 bytes), capped at an eighth of :max_parse_heap_size. This avoids most
+  # garbage collections while the heap grows. Larger initial heaps raised the
+  # peak heap of multi-megabyte bodies in benchmarks.
+  @heap_hint_divisor 4
 
   @impl true
   def init(opts) do
     {decoder, opts} = Keyword.pop(opts, :json_decoder)
     {body_reader, opts} = Keyword.pop(opts, :body_reader, nil)
     decoder = validate_decoder!(decoder)
-    {body_reader, decoder, opts}
+
+    max_parse_heap_size =
+      validate_max_parse_heap_size!(Keyword.get(opts, :max_parse_heap_size, @max_parse_heap_size))
+
+    {body_reader, decoder, Keyword.put(opts, :max_parse_heap_size, max_parse_heap_size)}
+  end
+
+  defp validate_max_parse_heap_size!(:infinity), do: :infinity
+  defp validate_max_parse_heap_size!(size) when is_integer(size) and size > 0, do: size
+
+  defp validate_max_parse_heap_size!(other) do
+    raise ArgumentError,
+          "the :max_parse_heap_size option of Plug.Parsers.JSON expects a positive integer " <>
+            "or :infinity, got: #{inspect(other)}"
   end
 
   defp validate_decoder!(nil) do
@@ -89,22 +145,23 @@ defmodule Plug.Parsers.JSON do
     {:ok, %{}, conn}
   end
 
-  defp decode({:ok, body, conn}, mfa_or_mod, opts) do
+  defp decode({:ok, body, conn}, decoder, opts) do
     nest_all = Keyword.get(opts, :nest_all_json, false)
+    max_parse_heap_size = Keyword.fetch!(opts, :max_parse_heap_size)
 
-    try do
-      case mfa_or_mod do
-        module when is_atom(module) -> module.decode!(body)
-        {module, fun, args} -> apply(module, fun, [body | args])
-      end
-    rescue
-      e -> raise Plug.Parsers.ParseError, exception: e
-    else
-      terms when is_map(terms) and not nest_all ->
+    case decode_body(body, decoder, max_parse_heap_size) do
+      {:ok, terms} when is_map(terms) and not nest_all ->
         {:ok, terms, conn}
 
-      terms ->
+      {:ok, terms} ->
         {:ok, %{"_json" => terms}, conn}
+
+      :too_large ->
+        raise Plug.Parsers.RequestTooLargeError,
+          message:
+            "the JSON body needs more memory to decode than the :max_parse_heap_size option " <>
+              "allows (#{max_parse_heap_size} words). If you are willing to process larger " <>
+              "requests, increase :max_parse_heap_size"
     end
   end
 
@@ -119,4 +176,53 @@ defmodule Plug.Parsers.JSON do
   defp decode({:error, _}, _decoder, _opts) do
     raise Plug.BadRequestError
   end
+
+  defp decode_body(body, decoder, max_parse_heap_size) do
+    if max_parse_heap_size == :infinity or byte_size(body) <= div(max_parse_heap_size, 16) do
+      {:ok, apply_decoder(decoder, body)}
+    else
+      decode_in_worker(body, decoder, max_parse_heap_size)
+    end
+  rescue
+    e -> raise Plug.Parsers.ParseError, exception: e
+  end
+
+  # Decodes in a separate process with a limited heap. The process exits with
+  # the result as its exit reason, so the result is copied to the caller once.
+  defp decode_in_worker(body, decoder, max_parse_heap_size) do
+    min_heap_size = min(div(byte_size(body), @heap_hint_divisor), div(max_parse_heap_size, 8))
+
+    {pid, ref} =
+      :erlang.spawn_opt(
+        fn -> exit(run_decoder(decoder, body)) end,
+        [
+          :monitor,
+          min_heap_size: min_heap_size,
+          max_heap_size: %{size: max_parse_heap_size, kill: true, error_logger: false}
+        ]
+      )
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, {:ok, terms}} ->
+        {:ok, terms}
+
+      {:DOWN, ^ref, :process, ^pid, {:raise, kind, reason, stack}} ->
+        :erlang.raise(kind, reason, stack)
+
+      {:DOWN, ^ref, :process, ^pid, :killed} ->
+        :too_large
+
+      {:DOWN, ^ref, :process, ^pid, reason} ->
+        exit(reason)
+    end
+  end
+
+  defp run_decoder(decoder, body) do
+    {:ok, apply_decoder(decoder, body)}
+  catch
+    kind, reason -> {:raise, kind, reason, __STACKTRACE__}
+  end
+
+  defp apply_decoder(module, body) when is_atom(module), do: module.decode!(body)
+  defp apply_decoder({module, fun, args}, body), do: apply(module, fun, [body | args])
 end

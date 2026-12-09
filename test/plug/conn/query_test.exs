@@ -1,7 +1,7 @@
 defmodule Plug.Conn.QueryTest do
   use ExUnit.Case, async: true
 
-  import Plug.Conn.Query, only: [decode: 1, encode: 1, encode: 2]
+  import Plug.Conn.Query, only: [decode: 1, decode: 3, encode: 1, encode: 2]
   doctest Plug.Conn.Query
 
   describe "decode" do
@@ -83,6 +83,94 @@ defmodule Plug.Conn.QueryTest do
     test "raises exception on bad www-form" do
       assert_raise Plug.Conn.InvalidQueryError, fn ->
         decode("_utf8=%R2%9P%93")
+      end
+    end
+
+    test "accepts options" do
+      assert_raise Plug.Parsers.BadEncodingError, fn ->
+        decode("_utf8=%R2%9P%93", %{}, invalid_exception: Plug.Parsers.BadEncodingError)
+      end
+
+      assert_raise Plug.Conn.InvalidQueryError, ~r/invalid UTF-8/, fn ->
+        decode("foo=%FF", %{}, [])
+      end
+
+      assert decode("foo=%FF", %{}, validate_utf8: false) == %{"foo" => <<255>>}
+      assert decode("foo=bar", [baz: "bat"], []) == %{"foo" => "bar", :baz => "bat"}
+    end
+
+    test "accepts the exception module as the third argument" do
+      assert_raise Plug.Parsers.BadEncodingError, fn ->
+        decode("_utf8=%R2%9P%93", %{}, Plug.Parsers.BadEncodingError)
+      end
+    end
+
+    test "raises on more than 10_000 params by default" do
+      query = Enum.map_join(1..10_000, "&", &"k#{&1}=v")
+      assert map_size(decode(query)) == 10_000
+
+      message =
+        "maximum number of query params is 10000, got a query with more params. " <>
+          "To accept more, increase the :max_params option"
+
+      assert_raise Plug.Conn.InvalidQueryError, message, fn ->
+        decode(query <> "&k=v")
+      end
+    end
+
+    test "raises on more params than :max_params" do
+      assert decode("a=1&b=2", %{}, max_params: 2) == %{"a" => "1", "b" => "2"}
+
+      assert_raise Plug.Conn.InvalidQueryError, ~r/maximum number of query params is 2/, fn ->
+        decode("a=1&b=2&c=3", %{}, max_params: 2)
+      end
+    end
+
+    test "counts each new nested map or list as a param" do
+      # The pair, a[b] and a
+      assert decode("a[b][c]=1", %{}, max_params: 3) == %{"a" => %{"b" => %{"c" => "1"}}}
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        decode("a[b][c]=1", %{}, max_params: 2)
+      end
+
+      # Two pairs and user
+      query = "user[name]=jane&user[email]=jane@example.com"
+      assert decode(query, %{}, max_params: 3)["user"]["email"] == "jane@example.com"
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        decode(query, %{}, max_params: 2)
+      end
+
+      # Two pairs and foo
+      assert decode("foo[]=1&foo[]=2", %{}, max_params: 3) == %{"foo" => ["1", "2"]}
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        decode("foo[]=1&foo[]=2", %{}, max_params: 2)
+      end
+    end
+
+    test "counts repeated keys" do
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        decode("a=1&a=2&a=3", %{}, max_params: 2)
+      end
+    end
+
+    test "does not count empty pairs or the empty query" do
+      assert decode("&a=1&&", %{}, max_params: 1) == %{"a" => "1"}
+      assert decode("", %{}, max_params: 0) == %{}
+    end
+
+    test "does not limit params with max_params: :infinity" do
+      query = Enum.map_join(1..10_001, "&", &"k#{&1}=v")
+      assert map_size(decode(query, %{}, max_params: :infinity)) == 10_001
+    end
+
+    test "raises on invalid :max_params" do
+      for value <- [-1, 1.0, nil, "10"] do
+        assert_raise ArgumentError, ~r/:max_params must be a non-negative integer/, fn ->
+          decode("a=1", %{}, max_params: value)
+        end
       end
     end
   end
@@ -228,9 +316,37 @@ defmodule Plug.Conn.QueryTest do
       end
     end
 
-    defp decode_pair(pairs) do
+    test "raises on more params than :max_params" do
+      pairs = [{"a", "1"}, {"b[c]", "2"}]
+      assert decode_pair(pairs, max_params: 3) == %{"a" => "1", "b" => %{"c" => "2"}}
+
+      assert_raise Plug.Conn.InvalidQueryError, ~r/maximum number of query params is 2/, fn ->
+        decode_pair(pairs, max_params: 2)
+      end
+
+      assert_raise Plug.Conn.InvalidQueryError, ~r/maximum number of query params is 1/, fn ->
+        decode_pair([{"", "1"}, {"", "2"}], max_params: 1)
+      end
+    end
+
+    test "raises on more than 10_000 params by default" do
+      pairs = for i <- 1..10_000, do: {"k#{i}", "v"}
+      assert map_size(decode_pair(pairs)) == 10_000
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        decode_pair([{"k", "v"} | pairs])
+      end
+    end
+
+    test "raises on invalid :max_params" do
+      assert_raise ArgumentError, ~r/:max_params must be a non-negative integer/, fn ->
+        Plug.Conn.Query.decode_init(max_params: :unlimited)
+      end
+    end
+
+    defp decode_pair(pairs, opts \\ []) do
       pairs
-      |> Enum.reduce(Plug.Conn.Query.decode_init(), &Plug.Conn.Query.decode_each/2)
+      |> Enum.reduce(Plug.Conn.Query.decode_init(opts), &Plug.Conn.Query.decode_each/2)
       |> Plug.Conn.Query.decode_done()
     end
   end

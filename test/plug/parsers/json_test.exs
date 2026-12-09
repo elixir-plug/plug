@@ -53,6 +53,23 @@ defmodule Plug.Parsers.JSONTest do
     end
   end
 
+  defmodule ProcessJSON do
+    # Returns the process that decoded the body.
+    def decode!(_body), do: %{"pid" => self()}
+
+    def decode_list!(_body), do: [self()]
+
+    # Allocates a list with one element per `bytes` body bytes.
+    def allocate!(body, bytes),
+      do: %{"list" => Enum.map(1..div(byte_size(body), bytes)//1, &{&1})}
+
+    def raise!(_body), do: raise("oops")
+
+    def throw!(_body), do: throw(:oops)
+
+    def exit!(_body), do: exit(:oops)
+  end
+
   defmodule BodyReader do
     def read_body(conn, opts) do
       {:ok, body, conn} = Plug.Conn.read_body(conn, opts)
@@ -201,5 +218,126 @@ defmodule Plug.Parsers.JSONTest do
     conn_array = "[]" |> json_conn() |> parse(nest_all_json: true)
     assert conn_object.params == %{"_json" => %{"_json" => []}}
     assert conn_array.params == %{"_json" => []}
+  end
+
+  describe "max_parse_heap_size" do
+    # With max_parse_heap_size: 16_000, bodies over 1_000 bytes are decoded in a separate process.
+    @small String.duplicate(" ", 1_000)
+    @large String.duplicate(" ", 1_001)
+
+    defp parse_with(body, decoder, opts \\ []) do
+      {decoder, args} = if is_tuple(decoder), do: decoder, else: {decoder, []}
+
+      body
+      |> json_conn()
+      |> parse(opts ++ [json_decoder: {ProcessJSON, decoder, args}, max_parse_heap_size: 16_000])
+    end
+
+    test "decodes small bodies in the request process" do
+      assert parse_with(@small, :decode!).params["pid"] == self()
+    end
+
+    test "defaults to 4_000_000 words, decoding bodies up to 250_000 bytes in the request process" do
+      decode = fn size ->
+        String.duplicate(" ", size)
+        |> json_conn()
+        |> parse(json_decoder: {ProcessJSON, :decode!, []})
+      end
+
+      assert decode.(250_000).params["pid"] == self()
+      assert decode.(250_001).params["pid"] != self()
+    end
+
+    test "decodes large bodies in a separate process" do
+      pid = parse_with(@large, :decode!).params["pid"]
+      assert is_pid(pid) and pid != self()
+      refute Process.alive?(pid)
+    end
+
+    test "applies nest_all_json to bodies decoded in a separate process" do
+      [pid] = parse_with(@large, :decode_list!).params["_json"]
+      assert pid != self()
+
+      %{"_json" => %{"pid" => pid}} = parse_with(@large, :decode!, nest_all_json: true).params
+      assert pid != self()
+    end
+
+    test "decodes all bodies in the request process when :infinity" do
+      assert parse_with(@large, :decode!, max_parse_heap_size: :infinity).params["pid"] == self()
+    end
+
+    test "raises RequestTooLargeError when decoding exceeds the limit" do
+      exception =
+        assert_raise Plug.Parsers.RequestTooLargeError,
+                     ~r/:max_parse_heap_size option allows \(16000 words\)/,
+                     fn ->
+                       parse_with(String.duplicate(" ", 50_000), {:allocate!, [1]})
+                     end
+
+      assert Plug.Exception.status(exception) == 413
+    end
+
+    test "can be set on Plug.Parsers or on the JSON parser" do
+      body = String.duplicate(" ", 50_000)
+      decoder = {ProcessJSON, :allocate!, [1]}
+
+      assert_raise Plug.Parsers.RequestTooLargeError, fn ->
+        body |> json_conn() |> parse(json_decoder: decoder, max_parse_heap_size: 16_000)
+      end
+
+      assert_raise Plug.Parsers.RequestTooLargeError, fn ->
+        body
+        |> json_conn()
+        |> parse(parsers: [{:json, json_decoder: decoder, max_parse_heap_size: 16_000}])
+      end
+
+      # The parser option takes precedence over the Plug.Parsers option.
+      conn =
+        body
+        |> json_conn()
+        |> parse(
+          parsers: [{:json, json_decoder: decoder, max_parse_heap_size: :infinity}],
+          max_parse_heap_size: 16_000
+        )
+
+      assert length(conn.params["list"]) == 50_000
+    end
+
+    test "decodes large bodies within the limit" do
+      # 1_001 bytes go to a separate process; one element per 10 bytes stays well within the limit.
+      conn = parse_with(@large, {:allocate!, [10]})
+      assert length(conn.params["list"]) == 100
+    end
+
+    test "raises ParseError when the decoder raises in a separate process" do
+      message = ~s(malformed request, a RuntimeError exception was raised with message "oops")
+
+      exception =
+        assert_raise Plug.Parsers.ParseError, message, fn ->
+          parse_with(@large, :raise!)
+        end
+
+      assert Plug.Exception.status(exception) == 400
+      assert %RuntimeError{} = exception.exception
+    end
+
+    test "propagates throws and exits from the decoder" do
+      for body <- [@small, @large] do
+        assert catch_throw(parse_with(body, :throw!)) == :oops
+        assert catch_exit(parse_with(body, :exit!)) == :oops
+      end
+    end
+
+    test "validates the option" do
+      for value <- [0, -1, 1.5, :none] do
+        message =
+          "the :max_parse_heap_size option of Plug.Parsers.JSON expects a positive integer " <>
+            "or :infinity, got: #{inspect(value)}"
+
+        assert_raise ArgumentError, message, fn ->
+          parse_with(@small, :decode!, max_parse_heap_size: value)
+        end
+      end
+    end
   end
 end

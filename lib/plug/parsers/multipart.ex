@@ -28,6 +28,12 @@ defmodule Plug.Parsers.MULTIPART do
     * `:multipart_to_params` - a MFA that receives the multipart headers and the
       connection and it must return a tuple of `{:ok, params, conn}`
 
+    * `:max_params` - the maximum number of params. While the body is read,
+      each part counts as one, including parts without a name and skipped
+      file parts. When the part names are decoded, they count as described
+      in the "Limits" section of `Plug.Conn.Query`. Use `:infinity` to
+      disable the limit. Defaults to `10_000`
+
   ## Multipart to params
 
   Once all multiparts are collected, they must be converted to params and this
@@ -60,6 +66,10 @@ defmodule Plug.Parsers.MULTIPART do
         {:ok, Plug.Conn.Query.decode_done(acc), conn}
       end
 
+  The default implementation passes the `:max_params` option to
+  `Plug.Conn.Query.decode_init/1`. A custom implementation that calls
+  `Plug.Conn.Query.decode_init/0` uses the default limit instead.
+
   ## Dynamic configuration
 
   If you need to dynamically configure how `Plug.Parsers.MULTIPART` behaves,
@@ -88,6 +98,8 @@ defmodule Plug.Parsers.MULTIPART do
 
   @behaviour Plug.Parsers
 
+  @max_params 10_000
+
   @impl true
   def init(opts) do
     # Remove the length from options as it would attempt
@@ -102,6 +114,9 @@ defmodule Plug.Parsers.MULTIPART do
       raise ":length option for Plug.Parsers.MULTIPART must be an integer"
     end
 
+    # Validates the :max_params option
+    _ = Plug.Conn.Query.decode_init(Keyword.take(opts, [:max_params]))
+    opts = Keyword.put_new(opts, :max_params, @max_params)
     m2p = opts[:multipart_to_params] || {__MODULE__, :multipart_to_params, [opts]}
     {m2p, limit, opts}
   end
@@ -127,9 +142,11 @@ defmodule Plug.Parsers.MULTIPART do
   end
 
   @doc false
-  def multipart_to_params(acc, conn, _opts) do
+  def multipart_to_params(acc, conn, opts) do
+    decoder = Plug.Conn.Query.decode_init(Keyword.take(opts, [:max_params]))
+
     acc =
-      List.foldr(acc, Plug.Conn.Query.decode_init(), fn
+      List.foldr(acc, decoder, fn
         {nil, _headers, _body}, acc -> acc
         {name, _headers, body}, acc -> Plug.Conn.Query.decode_each({name, body}, acc)
       end)
@@ -141,8 +158,9 @@ defmodule Plug.Parsers.MULTIPART do
 
   defp parse_multipart(conn, {m2p, limit, opts}) do
     read_result = read_part_headers(conn, limit, opts)
+    max_parts = Keyword.get(opts, :max_params, @max_params)
 
-    case parse_multipart(read_result, limit, opts, []) do
+    case parse_multipart(read_result, limit, max_parts, opts, []) do
       {:ok, limit, acc, conn} ->
         if limit >= 0 do
           {mod, fun, args} = m2p
@@ -156,28 +174,45 @@ defmodule Plug.Parsers.MULTIPART do
     end
   end
 
-  defp parse_multipart({:ok, headers, conn}, limit, opts, acc) when limit >= 0 do
+  defp parse_multipart({:ok, headers, conn}, limit, parts_left, opts, acc) when limit >= 0 do
+    # Count the part before reading it, so the parser stops
+    # before it keeps the headers and body of too many parts.
+    parts_left = count_part!(parts_left, opts)
     {conn, limit, acc} = parse_multipart_headers(headers, conn, limit, opts, acc)
 
     if limit >= 0 do
       read_result = read_part_headers(conn, limit, opts)
-      parse_multipart(read_result, limit, opts, acc)
+      parse_multipart(read_result, limit, parts_left, opts, acc)
     else
       {:ok, limit, acc, conn}
     end
   end
 
-  defp parse_multipart({:error, :too_large, conn}, _limit, _opts, _acc) do
+  defp parse_multipart({:error, :too_large, conn}, _limit, _parts_left, _opts, _acc) do
     {:error, :too_large, conn}
   end
 
-  defp parse_multipart({:ok, _headers, conn}, limit, _opts, acc) do
+  defp parse_multipart({:ok, _headers, conn}, limit, _parts_left, _opts, acc) do
     {:ok, limit, acc, conn}
   end
 
-  defp parse_multipart({:done, conn}, limit, _opts, acc) do
+  defp parse_multipart({:done, conn}, limit, _parts_left, _opts, acc) do
     {:ok, limit, acc, conn}
   end
+
+  defp count_part!(:infinity, _opts), do: :infinity
+
+  defp count_part!(0, opts) do
+    max = Keyword.get(opts, :max_params, @max_params)
+
+    message =
+      "maximum number of multipart parts is #{max}, got a request with more parts. " <>
+        "To accept more, increase the :max_params option"
+
+    raise Plug.Conn.InvalidQueryError, message: message
+  end
+
+  defp count_part!(parts_left, _opts), do: parts_left - 1
 
   defp parse_multipart_headers(headers, conn, limit, opts, acc) do
     limit = limit - headers_size(headers)

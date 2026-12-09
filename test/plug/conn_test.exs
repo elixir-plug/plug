@@ -1066,6 +1066,15 @@ defmodule Plug.ConnTest do
                  end
   end
 
+  test "fetch_query_params/2 with max_params" do
+    conn = fetch_query_params(conn(:get, "/foo?a=1&b[c]=2"), max_params: 3)
+    assert conn.query_params == %{"a" => "1", "b" => %{"c" => "2"}}
+
+    assert_raise Plug.Conn.InvalidQueryError, ~r/maximum number of query params is 2/, fn ->
+      fetch_query_params(conn(:get, "/foo?a=1&b[c]=2"), max_params: 2)
+    end
+  end
+
   test "fetch_query_params/1 with low length" do
     conn = conn(:get, "/foo?abc=123")
 
