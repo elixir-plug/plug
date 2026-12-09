@@ -153,6 +153,16 @@ defmodule Plug.Parsers do
              {:multipart, length: 20_000_000} # Increase to 20MB max upload
            ]
 
+  Multipart parts without a filename are kept in memory, so the above also
+  lets a single form field take up to 20MB. To keep a lower limit for them,
+  also give `:binary_length`:
+
+      plug Plug.Parsers,
+           parsers: [
+             :urlencoded,
+             {:multipart, length: 20_000_000, binary_length: 1_000_000}
+           ]
+
   ## Built-in parsers
 
   Plug ships with the following parsers:
