@@ -79,51 +79,105 @@ defmodule Plug.Conn.Query do
       iex> encode(%{"list" => %{0 => %{"a" => 1, "b" => 2}}})
       "list[0][a]=1&list[0][b]=2"
 
-  For stateful decoding, see `decode_init/0`, `decode_each/2`, and `decode_done/2`.
+  ## Limits
+
+  Keys can be nested at most 32 levels deep. For example, `a[b][c]` has 3 levels.
+
+  The number of params is limited by the `:max_params` option of `decode/3`
+  and `decode_init/1`, which defaults to `10_000`. Each key-value pair counts
+  as one param, and so does each nested map or list the first time a key
+  creates it:
+
+      iex> decode("user[name]=jane&user[email]=jane@example.com", %{}, max_params: 3)
+      %{"user" => %{"email" => "jane@example.com", "name" => "jane"}}
+
+      iex> decode("a[b][c]=1", %{}, max_params: 2)
+      ** (Plug.Conn.InvalidQueryError) maximum number of query params is 2, got a query with more params...
+
+  The decoder stores an entry for each param, so its memory usage grows with
+  the number of params rather than with the size of the query. A query with
+  many short or deeply nested keys can use far more memory than its size.
+
+  Exceeding either limit raises `Plug.Conn.InvalidQueryError`.
+
+  For stateful decoding, see `decode_init/1`, `decode_each/2`, and `decode_done/2`.
   """
 
   @typedoc """
   Stateful decoder accumulator.
 
-  See `decode_init/0`, `decode_each/2`, and `decode_done/2`.
+  See `decode_init/1`, `decode_each/2`, and `decode_done/2`.
   """
   @typedoc since: "1.16.0"
-  @opaque decoder() :: map()
+  @opaque decoder() :: {map(), non_neg_integer(), non_neg_integer() | :infinity}
 
   @max_nesting 32
+  @max_params 10_000
 
   @doc """
   Decodes the given `query`.
 
   The `query` is assumed to be encoded in the "x-www-form-urlencoded" format.
-  The format is decoded at first. Then, if `validate_utf8` is `true`, the decoded
-  result is validated for proper UTF-8 encoding. `validate_utf8` may also be
-  an atom with a custom exception to raise.
+  The format is decoded at first. Then, if `:validate_utf8` is `true`, the
+  decoded result is validated for proper UTF-8 encoding.
 
   `initial` is the initial "accumulator" where decoded values will be added.
 
-  `invalid_exception` is the exception module for the exception to raise on
-  errors with decoding.
-  """
-  @spec decode(String.t(), keyword(), module(), boolean()) :: %{optional(String.t()) => term()}
-  def decode(
-        query,
-        initial \\ [],
-        invalid_exception \\ Plug.Conn.InvalidQueryError,
-        validate_utf8 \\ true
-      )
+  ## Options
 
-  def decode("", initial, _invalid_exception, _validate_utf8) do
+    * `:invalid_exception` - the exception module to raise on errors with
+      decoding. Defaults to `Plug.Conn.InvalidQueryError`.
+
+    * `:validate_utf8` - whether to validate that decoded keys and values are
+      UTF-8 encoded. It may also be an atom with a custom exception to raise.
+      Defaults to `true`.
+
+    * `:max_params` - the maximum number of params, see "Limits" in the module
+      documentation. Use `:infinity` to disable the limit. Defaults to `10_000`.
+
+  The third argument may also be the exception module, as in `decode/4`.
+  """
+  @spec decode(String.t(), Enumerable.t(), keyword() | module()) ::
+          %{optional(String.t()) => term()}
+  def decode(query, initial \\ [], opts \\ [])
+
+  def decode(query, initial, opts) when is_list(opts) do
+    invalid_exception = Keyword.get(opts, :invalid_exception, Plug.Conn.InvalidQueryError)
+    validate_utf8 = Keyword.get(opts, :validate_utf8, true)
+    decode_query(query, initial, invalid_exception, validate_utf8, decode_init(opts))
+  end
+
+  def decode(query, initial, invalid_exception) when is_atom(invalid_exception) do
+    decode_query(query, initial, invalid_exception, true, decode_init())
+  end
+
+  @deprecated "Use decode/3 with options"
+  def decode(query, initial, invalid_exception, validate_utf8) do
+    decode_query(query, initial, invalid_exception, validate_utf8, decode_init())
+  end
+
+  defp decode_query("", initial, _invalid_exception, _validate_utf8, _decoder) do
     Map.new(initial)
   end
 
-  def decode(query, initial, invalid_exception, validate_utf8)
-      when is_binary(query) do
-    parts = :binary.split(query, "&", [:global])
-
-    parts
-    |> Enum.reduce(decode_init(), &decode_www_pair(&1, &2, invalid_exception, validate_utf8))
+  defp decode_query(query, initial, invalid_exception, validate_utf8, decoder)
+       when is_binary(query) do
+    query
+    |> decode_www_pairs(:binary.compile_pattern("&"), decoder, invalid_exception, validate_utf8)
     |> decode_done(initial)
+  end
+
+  # Split off one pair at a time. Splitting the whole query upfront would build
+  # a list with an element per pair, which can be much larger than the query.
+  defp decode_www_pairs(query, pattern, decoder, invalid_exception, validate_utf8) do
+    case :binary.split(query, pattern) do
+      [pair, rest] ->
+        decoder = decode_www_pair(pair, decoder, invalid_exception, validate_utf8)
+        decode_www_pairs(rest, pattern, decoder, invalid_exception, validate_utf8)
+
+      [pair] ->
+        decode_www_pair(pair, decoder, invalid_exception, validate_utf8)
+    end
   end
 
   defp decode_www_pair("", acc, _invalid_exception, _validate_utf8) do
@@ -161,9 +215,27 @@ defmodule Plug.Conn.Query do
 
   Use `decode_each/2` and `decode_done/2` to decode and complete.
   See `decode_each/2` for examples.
+
+  ## Options
+
+    * `:max_params` - the maximum number of params, see "Limits" in the module
+      documentation. Use `:infinity` to disable the limit. Defaults to `10_000`.
+
   """
-  @spec decode_init() :: decoder()
-  def decode_init(), do: %{root: []}
+  @spec decode_init(keyword()) :: decoder()
+  def decode_init(opts \\ []) do
+    max_params =
+      case Keyword.get(opts, :max_params, @max_params) do
+        max when (is_integer(max) and max >= 0) or max == :infinity ->
+          max
+
+        other ->
+          raise ArgumentError,
+                ":max_params must be a non-negative integer or :infinity, got: #{inspect(other)}"
+      end
+
+    {%{root: []}, 0, max_params}
+  end
 
   @doc """
   Decodes the given `pair` tuple.
@@ -184,11 +256,11 @@ defmodule Plug.Conn.Query do
   @spec decode_each({term(), term()}, decoder()) :: decoder()
   def decode_each(pair, decoder)
 
-  def decode_each({"", value}, map) do
-    insert_keys([{:root, ""}], value, map)
+  def decode_each({"", value}, {map, count, max}) do
+    insert_keys([{:root, ""}], value, map, count, max)
   end
 
-  def decode_each({key, value}, map) do
+  def decode_each({key, value}, {map, count, max}) do
     # Examples:
     #
     #     users
@@ -211,7 +283,7 @@ defmodule Plug.Conn.Query do
         _ -> [{:root, key}]
       end
 
-    insert_keys(keys, value, map)
+    insert_keys(keys, value, map, count, max)
   end
 
   defp split_keys(<<?], ?[, rest::binary>>, binary, current_pos, start_pos, level, acc, count) do
@@ -248,21 +320,40 @@ defmodule Plug.Conn.Query do
 
   defp check_nesting!(_count), do: :ok
 
-  defp insert_keys([{level, key} | rest], value, map) do
+  # Each insertion adds one entry to the decoder, so the count
+  # bounds the memory used by the decoder.
+  defp insert_keys([{level, key} | rest], value, map, count, max) do
+    count = count + 1
+    check_params!(count, max)
+
     case map do
-      %{^level => entries} -> %{map | level => [{key, value} | entries]}
-      %{} -> insert_keys(rest, [:pointer | level], Map.put(map, level, [{key, value}]))
+      %{^level => entries} ->
+        {%{map | level => [{key, value} | entries]}, count, max}
+
+      %{} ->
+        map = Map.put(map, level, [{key, value}])
+        insert_keys(rest, [:pointer | level], map, count, max)
     end
   end
 
-  defp insert_keys([], _value, map) do
-    map
+  defp insert_keys([], _value, map, count, max) do
+    {map, count, max}
   end
+
+  defp check_params!(count, max) when is_integer(max) and count > max do
+    message =
+      "maximum number of query params is #{max}, got a query with more params. " <>
+        "To accept more, increase the :max_params option"
+
+    raise Plug.Conn.InvalidQueryError, message: message
+  end
+
+  defp check_params!(_count, _max), do: :ok
 
   @doc """
   Finishes stateful decoding and returns a map with the decoded pairs.
 
-  `decoder` is the stateful decoder returned by `decode_init/0` and `decode_each/2`.
+  `decoder` is the stateful decoder returned by `decode_init/1` and `decode_each/2`.
   `initial` is an enumerable of key-value pairs that functions as the initial
   accumulator for the returned map (see examples below).
 
@@ -275,8 +366,8 @@ defmodule Plug.Conn.Query do
 
   """
   @spec decode_done(decoder(), Enumerable.t()) :: %{optional(String.t()) => term()}
-  def decode_done(%{root: root} = decoder, initial \\ []) do
-    finalize_map(root, Enum.to_list(initial), decoder)
+  def decode_done({%{root: root} = map, _count, _max}, initial \\ []) do
+    finalize_map(root, Enum.to_list(initial), map)
   end
 
   defp finalize_pointer(key, map) do

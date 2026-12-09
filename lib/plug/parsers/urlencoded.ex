@@ -16,6 +16,17 @@ defmodule Plug.Parsers.URLENCODED do
 
   So by default, `Plug.Parsers` will read 1_000_000 bytes at a time from the
   socket with an overall limit of 8_000_000 bytes.
+
+  Besides the options supported by `Plug.Conn.read_body/2`, the urlencoded
+  parser also checks for:
+
+    * `:validate_utf8` - specifies whether decoded keys and values should be
+      validated as utf8 binaries. It is either a boolean or a custom exception
+      to raise
+
+    * `:max_params` - the maximum number of params, see the "Limits" section
+      of `Plug.Conn.Query`. Use `:infinity` to disable the limit. Defaults
+      to `10_000`
   """
 
   @behaviour Plug.Parsers
@@ -23,6 +34,8 @@ defmodule Plug.Parsers.URLENCODED do
   @impl true
   def init(opts) do
     opts = Keyword.put_new(opts, :length, 1_000_000)
+    # Validates the :max_params option
+    _ = Plug.Conn.Query.decode_init(Keyword.take(opts, [:max_params]))
     Keyword.pop(opts, :body_reader, {Plug.Conn, :read_body, []})
   end
 
@@ -30,15 +43,11 @@ defmodule Plug.Parsers.URLENCODED do
   def parse(conn, "application", "x-www-form-urlencoded", _headers, {{mod, fun, args}, opts}) do
     case apply(mod, fun, [conn, opts | args]) do
       {:ok, body, conn} ->
-        validate_utf8 = Keyword.get(opts, :validate_utf8, true)
+        query_opts =
+          [invalid_exception: Plug.Parsers.BadEncodingError] ++
+            Keyword.take(opts, [:validate_utf8, :max_params])
 
-        {:ok,
-         Plug.Conn.Query.decode(
-           body,
-           %{},
-           Plug.Parsers.BadEncodingError,
-           validate_utf8
-         ), conn}
+        {:ok, Plug.Conn.Query.decode(body, %{}, query_opts), conn}
 
       {:more, _data, conn} ->
         {:error, :too_large, conn}
