@@ -7,10 +7,10 @@ defmodule Plug.Parsers.MULTIPART do
   All options supported by `Plug.Conn.read_body/2` are also supported here.
   They are repeated here for convenience:
 
-    * `:length` - sets the maximum number of bytes kept in memory: the bodies
-      of parts without a filename plus the headers of every part. Defaults to
-      8_000_000 bytes. Unless `:file_length` is given, it also limits the whole
-      request
+    * `:length` - sets the maximum number of bytes kept in memory: form
+      fields and any other parts without a filename, plus the headers of
+      every part. Defaults to 8_000_000 bytes (8MB). Unless `:file_length` is
+      given, it also limits the size of the whole request
 
     * `:read_length` - sets the amount of bytes to read at one time from the
       underlying socket to fill the chunk, defaults to 1_000_000 bytes
@@ -24,11 +24,10 @@ defmodule Plug.Parsers.MULTIPART do
   Besides the options supported by `Plug.Conn.read_body/2`, the multipart parser
   also checks for:
 
-    * `:file_length` - sets the maximum number of bytes to read from the
-      request, including parts with a filename, which are written to disk
-      rather than kept in memory. Defaults to the value of `:length`. Raise it
-      instead of `:length` to accept large file uploads without letting other
-      parts take as much memory
+    * `:file_length` - sets the maximum size of the whole request in bytes,
+      including uploaded files, which are streamed to disk rather than kept in
+      memory. Defaults to the value of `:length`. Raise it instead of `:length`
+      to accept large uploads without letting other parts use as much memory
 
     * `:validate_utf8` - specifies whether multipart body parts should be validated
       as utf8 binaries. It is either a boolean or a custom exception to raise
