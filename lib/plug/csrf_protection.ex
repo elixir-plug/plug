@@ -399,11 +399,65 @@ defmodule Plug.CSRFProtection do
 
   defp cross_origin_js?(%Plug.Conn{}), do: false
 
+  @js_mime_essences ~w(
+    application/ecmascript
+    application/javascript
+    application/x-ecmascript
+    application/x-javascript
+    text/ecmascript
+    text/javascript
+    text/javascript1.0
+    text/javascript1.1
+    text/javascript1.2
+    text/javascript1.3
+    text/javascript1.4
+    text/javascript1.5
+    text/jscript
+    text/livescript
+    text/x-ecmascript
+    text/x-javascript
+  )
+
   defp js_content_type?(conn) do
-    conn
-    |> get_resp_header("content-type")
-    |> Enum.any?(&String.starts_with?(&1, ~w(text/javascript application/javascript)))
+    case get_resp_header(conn, "content-type") do
+      [] -> false
+      headers -> Enum.any?(headers, &js_mime_type?/1) or js_mime_type?(Enum.join(headers, ", "))
+    end
   end
+
+  defp js_mime_type?(content_type) do
+    content_type
+    |> split_outside_quotes()
+    |> Enum.any?(fn value ->
+      raw_essence =
+        value
+        |> String.split(";", parts: 2)
+        |> hd()
+        |> String.trim()
+
+      essence = String.downcase(raw_essence, :ascii)
+
+      essence in @js_mime_essences or
+        String.starts_with?(raw_essence, ["text/javascript", "application/javascript"])
+    end)
+  end
+
+  defp split_outside_quotes(binary), do: split_outside_quotes(binary, <<>>, false, false, [])
+
+  defp split_outside_quotes(<<>>, current, _in_quotes, _escaped, acc),
+    do: Enum.reverse([current | acc])
+
+  defp split_outside_quotes(<<?\\, c, rest::binary>>, current, true, false, acc),
+    do: split_outside_quotes(rest, <<current::binary, ?\\, c>>, true, false, acc)
+
+  defp split_outside_quotes(<<?", rest::binary>>, current, in_quotes, _escaped, acc),
+    do: split_outside_quotes(rest, <<current::binary, ?">>, not in_quotes, false, acc)
+
+  defp split_outside_quotes(<<?,, rest::binary>>, current, false, _escaped, acc),
+    do: split_outside_quotes(rest, <<>>, false, false, [current | acc])
+
+  defp split_outside_quotes(<<c, rest::binary>>, current, in_quotes, _escaped, acc),
+    do: split_outside_quotes(rest, <<current::binary, c>>, in_quotes, false, acc)
 
   defp xhr?(conn) do
     "XMLHttpRequest" in get_req_header(conn, "x-requested-with")

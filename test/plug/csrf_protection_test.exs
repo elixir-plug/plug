@@ -44,7 +44,7 @@ defmodule Plug.CSRFProtectionTest do
     |> fetch_session
     |> put_session("key", "val")
     |> CSRFProtection.call(CSRFProtection.init(csrf_plug_opts))
-    |> put_resp_content_type(conn.assigns[:content_type] || "text/html")
+    |> put_resp_content_type(conn.assigns[:content_type] || "text/html", nil)
   end
 
   defp handle_token(conn) do
@@ -374,12 +374,62 @@ defmodule Plug.CSRFProtectionTest do
   end
 
   test "non-XHR Javascript GET requests are forbidden" do
-    assert_raise InvalidCrossOriginRequestError, fn ->
-      conn(:get, "/") |> assign(:content_type, "application/javascript") |> call()
+    for content_type <- [
+          "application/javascript",
+          "text/javascript",
+          "TEXT/JAVASCRIPT",
+          "Application/JavaScript; charset=utf-8",
+          " text/javascript ; charset=utf-8",
+          "application/x-javascript",
+          "application/ecmascript",
+          "application/x-ecmascript",
+          "text/ecmascript",
+          "text/x-javascript",
+          "text/x-ecmascript",
+          "text/javascript1.0",
+          "text/javascript1.5",
+          "text/javascript1.6",
+          "text/javascript1.7",
+          "text/jscript",
+          "text/livescript",
+          "text/javascript; bad",
+          "text/plain, text/javascript",
+          "text/javascript, text/plain"
+        ] do
+      assert_raise InvalidCrossOriginRequestError, fn ->
+        conn(:get, "/") |> assign(:content_type, content_type) |> call()
+      end
     end
 
+    conn = conn(:get, "/") |> assign(:content_type, "application/json") |> call()
+    refute conn.halted
+
+    conn = conn(:get, "/") |> assign(:content_type, "Application/JavaScript+JSON") |> call()
+    refute conn.halted
+
+    conn =
+      conn(:get, "/")
+      |> assign(:content_type, ~s|text/plain; note="alpha,text/javascript,omega"|)
+      |> call()
+
+    refute conn.halted
+
     assert_raise InvalidCrossOriginRequestError, fn ->
-      conn(:get, "/") |> assign(:content_type, "text/javascript") |> call()
+      conn(:get, "/")
+      |> Map.update!(:secret_key_base, fn _ -> @secret end)
+      |> fetch_query_params()
+      |> Plug.Session.call(@default_opts)
+      |> fetch_session()
+      |> put_session("key", "val")
+      |> CSRFProtection.call(CSRFProtection.init([]))
+      |> Map.update!(:resp_headers, fn headers ->
+        [
+          {"content-type", ~s|text/plain; note="open|},
+          {"content-type", ~s|close", text/javascript|}
+          | headers
+        ]
+      end)
+      |> send_resp(200, "ok")
     end
   end
 
