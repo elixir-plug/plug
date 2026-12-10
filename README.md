@@ -342,15 +342,12 @@ Finally, remember all interactions in our official spaces follow our [Code of Co
 
 ## Supported Versions
 
-Bug fixes only for the current release. Security patches for the last four minor releases. For example:
+Bug fixes only for the current release. Security patches for the current and past minor release. For example:
 
 | Branch | Support                  |
 |--------|--------------------------|
-| v1.20  | Bug fixes                |
-| v1.19  | Security patches only    |
-| v1.18  | Security patches only    |
-| v1.17  | Security patches only    |
-| v1.16  | Security patches only    |
+| v1.21  | Bug fixes                |
+| v1.20  | Security patches only    |
 
 ## License
 
