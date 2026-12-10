@@ -248,6 +248,15 @@ defmodule Plug.Parsers.MULTIPART do
     # Headers are kept in memory, so they count towards the length.
     limit = limit - headers_size(headers)
 
+    # Stop before reading the body if the headers exhausted the length.
+    if limit < 0 do
+      {conn, {file_limit, limit}, acc}
+    else
+      parse_multipart_part(headers, conn, {file_limit, limit}, opts, decoder, acc)
+    end
+  end
+
+  defp parse_multipart_part(headers, conn, {file_limit, limit}, opts, decoder, acc) do
     case multipart_type(headers) do
       {:binary, name} ->
         {:ok, limit, body, conn} =

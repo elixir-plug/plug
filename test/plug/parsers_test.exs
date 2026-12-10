@@ -741,6 +741,39 @@ defmodule Plug.ParsersTest do
     assert warning =~ ":length was given to Plug.Parsers.MULTIPART without :file_length"
   end
 
+  defmodule NotifyParams do
+    def decode_init(opts), do: Keyword.fetch!(opts, :test_pid)
+
+    def decode_each({name, _headers, _body}, pid) do
+      send(pid, {:decoded, name})
+      pid
+    end
+
+    def decode_done(_pid), do: %{}
+  end
+
+  test "does not read the body of a multipart part whose headers exceed the length" do
+    multipart =
+      "--deadbeef\r\ncontent-disposition: form-data; name=\"file\"; filename=\"foo.txt\"\r\n" <>
+        "x-a: " <>
+        String.duplicate("a", 100) <>
+        "\r\n\r\n" <>
+        String.duplicate("a", 5_000) <> "\r\n--deadbeef--\r\n"
+
+    assert_raise Plug.Parsers.RequestTooLargeError, fn ->
+      conn(:post, "/", multipart)
+      |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
+      |> parse(
+        length: 300,
+        file_length: 10_000,
+        multipart_to_params: NotifyParams,
+        test_pid: self()
+      )
+    end
+
+    refute_received {:decoded, _}
+  end
+
   test "raises when the headers of many multipart files exceed the length" do
     part =
       "--deadbeef\r\ncontent-disposition: form-data; name=\"file\"; filename=\"foo.txt\"\r\n\r\na\r\n"
