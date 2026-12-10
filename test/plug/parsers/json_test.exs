@@ -202,6 +202,25 @@ defmodule Plug.Parsers.JSONTest do
     assert Plug.Exception.status(exception) == 413
   end
 
+  test "limits bodies to 1MB by default" do
+    body = "\"" <> String.duplicate("a", 1_000_000) <> "\""
+
+    assert_raise Plug.Parsers.RequestTooLargeError, fn ->
+      body |> json_conn() |> parse()
+    end
+
+    "[1, 2, 3]"
+    |> json_conn()
+    |> parse(body_reader: {__MODULE__, :read_body_with_length, [self()]})
+
+    assert_received {:length, 1_000_000}
+  end
+
+  def read_body_with_length(conn, opts, pid) do
+    send(pid, {:length, opts[:length]})
+    {:ok, "[1, 2, 3]", conn}
+  end
+
   test "raises ParseError with malformed JSON" do
     message = ~s(malformed request, a RuntimeError exception was raised with message "oops")
 

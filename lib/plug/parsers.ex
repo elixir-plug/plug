@@ -6,7 +6,8 @@ defmodule Plug.Parsers do
 
     defexception message:
                    "the request is too large. If you are willing to process " <>
-                     "larger requests, please give a :length to Plug.Parsers",
+                     "larger requests, please give a :length to Plug.Parsers " <>
+                     "(or a :file_length for multipart file uploads)",
                  plug_status: 413
   end
 
@@ -61,9 +62,9 @@ defmodule Plug.Parsers do
   not been explicitly accepted with the `:pass` option.
 
   `Plug.Parsers.RequestTooLargeError` will be raised if the request goes over
-  the given limit. The default length is 8MB and it can be customized by passing
-  the `:length` option to the Plug. `:read_timeout` and `:read_length`, as
-  described by `Plug.Conn.read_body/2`, are also supported.
+  the given limit. The limits depend on each parser, see the "Limits" section
+  below. `:read_timeout` and `:read_length`, as described by `Plug.Conn.read_body/2`,
+  are also supported.
 
   Parsers may raise a `Plug.Parsers.ParseError` if the request has a malformed
   body.
@@ -145,31 +146,38 @@ defmodule Plug.Parsers do
 
   A common set of shared options given to Plug.Parsers is `:length`,
   `:read_length` and `:read_timeout`, which customizes the maximum
-  request length you want to accept. For example, to support file
-  uploads, you can do:
+  request length you want to accept. For example:
 
       plug Plug.Parsers,
-           parsers: [:urlencoded, :multipart],
-           length: 20_000_000
+           parsers: [:urlencoded, :json],
+           json_decoder: Jason,
+           length: 2_000_000
 
   However, the above will increase the maximum length of all request
-  types. If you want to increase the limit only for multipart requests
-  (which is typically the ones used for file uploads), you can do:
+  types. File uploads are limited separately by the `:file_length`
+  option of the multipart parser, so to accept larger uploads, you
+  can do:
 
       plug Plug.Parsers,
            parsers: [
              :urlencoded,
-             {:multipart, length: 20_000_000} # Increase to 20MB max upload
+             {:multipart, file_length: 20_000_000} # Increase to 20MB max upload
            ]
+
+  Multipart parts without a filename are kept in memory and remain limited
+  by `:length`, which defaults to 1MB for multipart.
 
   ## Limits
 
   Request bodies and query strings are limited both in size and in the work
   needed to parse them:
 
-    * `:length` - the size of the body in bytes. Defaults to `8_000_000`
-      bytes, and to `1_000_000` bytes for urlencoded bodies. Exceeding it
-      raises `Plug.Parsers.RequestTooLargeError` (413)
+    * `:length` - the size of the body in bytes. Defaults to `1_000_000`
+      bytes for the built-in parsers. For multipart, it limits the parts
+      kept in memory, while uploaded files are limited by `:file_length`
+      (8MB by default). Custom parsers calling `Plug.Conn.read_body/2`
+      default to `8_000_000` bytes. Exceeding either raises
+      `Plug.Parsers.RequestTooLargeError` (413)
 
     * `:query_string_length` - the size of the query string in bytes.
       Defaults to `1_000_000` bytes
@@ -189,15 +197,14 @@ defmodule Plug.Parsers do
       plug Plug.Parsers,
            parsers: [
              :urlencoded,
-             {:multipart, length: 20_000_000, max_params: 50_000},
-             {:json, max_parse_heap_size: 20_000_000}
+             {:multipart, file_length: 20_000_000, max_params: 50_000},
+             {:json, length: 8_000_000, max_parse_heap_size: 48_000_000}
            ],
            json_decoder: Jason
 
   The query string always uses the `:max_params` given to `Plug.Parsers`
   itself. Outside of `Plug.Parsers`, pass `:max_params` to
-  `Plug.Conn.fetch_query_params/2`, `Plug.Conn.Query.decode/3` or
-  `Plug.Conn.Query.decode_init/1`.
+  `Plug.Conn.fetch_query_params/2`.
 
   ## Built-in parsers
 

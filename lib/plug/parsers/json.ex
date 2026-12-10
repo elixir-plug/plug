@@ -13,52 +13,48 @@ defmodule Plug.Parsers.JSON do
   They are repeated here for convenience:
 
     * `:length` - sets the maximum number of bytes to read from the request,
-      defaults to 8_000_000 bytes
+      defaults to 1_000_000 bytes
     * `:read_length` - sets the amount of bytes to read at one time from the
       underlying socket to fill the chunk, defaults to 1_000_000 bytes
     * `:read_timeout` - sets the timeout for each socket read, defaults to
       15_000ms
 
-  So by default, `Plug.Parsers` will read 1_000_000 bytes at a time from the
-  socket with an overall limit of 8_000_000 bytes.
+  By default, `Plug.Parsers` will read 1_000_000 bytes at a time from the
+  socket with an overall limit of 1_000_000 bytes.
 
   The option `:nest_all_json`, when true, specifies all parsed JSON (including maps)
   are parsed into a `"_json"` key.
 
   The option `:max_parse_heap_size` limits the memory used to decode large
-  bodies, see the next section.
+  bodies, in addition to `:length`, see the next section.
 
   ## Limiting memory usage
 
-  Decoded JSON can need much more memory than the body itself. Dense JSON
-  documents commonly need 10 to 20 times their size while they are decoded,
-  and crafted documents can need more.
+  Decoded JSON can need much more memory than the body itself, as each value
+  becomes a separate term in memory. How much depends on how dense the document
+  is: a document made of long strings needs little more than its size, while
+  one made of many small values, such as `[{"a":1},{"a":1},...]`, can need
+  up to 50 times its size while it is decoded.
 
   To bound this memory, bodies larger than `:max_parse_heap_size` divided by
   16 bytes are decoded in a separate process. The heap of that process is
   limited to `:max_parse_heap_size` words. If decoding needs more, the process
-  is killed and `Plug.Parsers.RequestTooLargeError` is raised. Smaller bodies are decoded in
-  the request process, which avoids starting a process for each request.
+  is killed and `Plug.Parsers.RequestTooLargeError` is raised. Smaller bodies
+  are decoded in the request process, which avoids starting a process for each
+  request.
 
   `:max_parse_heap_size` defaults to `4_000_000` words, which is 32MB on 64-bit
-  systems. This is in line with the memory used by urlencoded and multipart
-  bodies at their default `:max_params` limit, and it accepts dense JSON
-  documents of about 2MB. Bodies up to 250_000 bytes are decoded in the
-  request process.
+  systems. This is the limit of how much memory can be used during parsing,
+  in line with the memory used by urlencoded and multipart bodies at their default
+  `:max_params` limit. Dividing the default by 16 gives us `250kb`, which is the
+  minimum value that triggers a separate decoder process. Typical JSON payloads
+  up to the default `:length` of 1MB fit within it, but the densest documents are
+  rejected from about 700KB.
 
-  To accept larger dense documents, raise `:max_parse_heap_size` to about
-  2_500_000 words per megabyte of JSON, and `:length` to the largest body
-  you accept. You can do so for JSON requests only:
-
-      plug Plug.Parsers,
-           parsers: [:urlencoded, {:json, length: 20_000_000, max_parse_heap_size: 50_000_000}],
-           json_decoder: Jason
+  Note the separate process can also improve decoding time, as no garbage collection
+  is necessary once the decoding is done.
 
   Use `:infinity` to decode all bodies in the request process without a limit.
-
-  Because large bodies are decoded in a separate process, a custom
-  `:json_decoder` must not depend on the calling process, for example on its
-  process dictionary.
   """
 
   @behaviour Plug.Parsers
@@ -73,6 +69,7 @@ defmodule Plug.Parsers.JSON do
 
   @impl true
   def init(opts) do
+    opts = Keyword.put_new(opts, :length, 1_000_000)
     {decoder, opts} = Keyword.pop(opts, :json_decoder)
     {body_reader, opts} = Keyword.pop(opts, :body_reader, nil)
     decoder = validate_decoder!(decoder)

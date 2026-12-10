@@ -2,11 +2,19 @@
 
 ## v1.21.0-dev
 
+### Backwards incompatible changes
+
+For security reasons, we are changing the defaults for parsing:
+
+  * [Plug.Parsers.JSON] Lower the default `:length` from 8MB to 1MB, in line with the urlencoded parser. `:max_parse_heap_size` still applies on top of it
+  * [Plug.Parsers.MULTIPART] `:length` now limits only the parts kept in memory (parts without a filename and the headers of all parts) and its default is lowered from 8MB to 1MB. Uploaded files are limited by the new `:file_length` option. When only `:length` is given, `:file_length` defaults to it and a warning is emitted
+
 ### Enhancements
 
   * [Plug.Conn.Status] Use the RFC 9110 reason phrases for 413, 414, and 416, keeping the previous atoms as aliases
   * [Plug.CSRFProtection] Treat the safe, idempotent HTTP QUERY method (RFC 10008) as unprotected
   * [Plug.Parsers] Parse request bodies for the HTTP QUERY method (RFC 10008)
+  * [Plug.Parsers.MULTIPART] Add `:file_length` to limit uploaded files separately from `:length`. It defaults to 8MB, or to `:length` if only `:length` is given
   * [Plug.Router] Add the `query/3` macro for routing HTTP QUERY (RFC 10008) requests
   * [Plug.Static] Use weak comparison and accept lists and `*` in `If-None-Match`
 
