@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.20.5 (2026-12-10)
+
+### Security
+
+  * [Plug.Conn.Query] Limit the amount of parameters parsed in a query (CVE-2026-130409)
+  * [Plug.Parsers.JSON] Limit the amount of heap memory used when decoding (CVE-2026-130409)
+  * [Plug.Parsers.MULTIPART] Limit the amount of headers in each multipart (CVE-2026-135639)
+
+### Deprecations
+
+  * [Plug.Conn.Query] `decode/4` is deprecated in favor of `decode/3`
+  * [Plug.Parsers.MULTIPART] `multipart_to_params` must be a module for streaming decoding rather than a MFA
+
 ## v1.20.4 (2026-11-17)
 
 ### Security
