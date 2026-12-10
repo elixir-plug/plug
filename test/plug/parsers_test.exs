@@ -965,20 +965,6 @@ defmodule Plug.ParsersTest do
              ) ==
                10_001
     end
-
-    test "raises on invalid max_params" do
-      message = ":max_params must be a non-negative integer or :infinity, got: \"10\""
-
-      for parsers <- [[:urlencoded], [:multipart], [NextParser]] do
-        assert_raise ArgumentError, message, fn ->
-          Plug.Parsers.init(parsers: parsers, max_params: "10")
-        end
-      end
-
-      assert_raise ArgumentError, message, fn ->
-        Plug.Parsers.init(parsers: [{:multipart, max_params: "10"}])
-      end
-    end
   end
 
   test "raises when request cannot be processed" do

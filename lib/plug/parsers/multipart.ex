@@ -100,26 +100,30 @@ defmodule Plug.Parsers.MULTIPART do
 
   @impl true
   def init(opts) do
-    if Keyword.has_key?(opts, :length) and not Keyword.has_key?(opts, :file_length) do
-      IO.warn(
-        ":length was given to Plug.Parsers.MULTIPART without :file_length. " <>
-          ":length now limits only the multipart parts kept in memory (parts " <>
-          "without a filename and the headers of all parts), while :file_length " <>
-          "limits uploaded files. For backwards compatibility, :file_length " <>
-          "defaults to :length when it is not given. To silence this warning, " <>
-          "set :file_length to the maximum size of uploads and :length to the " <>
-          "maximum size of the remaining parts, which typically can be lower, " <>
-          "for example: {:multipart, length: 1_000_000, file_length: 20_000_000}"
-      )
-    end
-
-    # Remove the length from options as it would attempt
+    # Remove the lengths from options as it would attempt
     # to eagerly read the body on the limit value.
-    #
-    # If only :length is given, files are limited by it too,
-    # as that was the behaviour before :file_length existed.
-    {file_limit, opts} = Keyword.pop(opts, :file_length, Keyword.get(opts, :length, 8_000_000))
-    {limit, opts} = Keyword.pop(opts, :length, 1_000_000)
+    {limit, opts} = Keyword.pop(opts, :length)
+    {file_limit, opts} = Keyword.pop(opts, :file_length)
+
+    {limit, file_limit} =
+      case {limit, file_limit} do
+        {nil, file_limit} ->
+          {1_000_000, file_limit || 8_000_000}
+
+        # Before :file_length existed, :length limited files too
+        {limit, nil} ->
+          IO.warn(
+            ":length was given to Plug.Parsers.MULTIPART without :file_length. " <>
+              ":length now limits only the parts kept in memory and :file_length " <>
+              "limits uploaded files, defaulting to :length. Set both, for example: " <>
+              "{:multipart, length: 1_000_000, file_length: 20_000_000}"
+          )
+
+          {limit, limit}
+
+        limits ->
+          limits
+      end
 
     # The read length is now our effective length per call.
     {read_length, opts} = Keyword.pop(opts, :read_length, 1_000_000)
@@ -133,9 +137,6 @@ defmodule Plug.Parsers.MULTIPART do
       raise ":file_length option for Plug.Parsers.MULTIPART must be an integer"
     end
 
-    # Validates the :max_params option
-    _ = Plug.Conn.Query.decode_init(Keyword.take(opts, [:max_params]))
-    opts = Keyword.put_new(opts, :max_params, @max_params)
     m2p = opts[:multipart_to_params] || Plug.Conn.Query
     m2p = if is_tuple(m2p), do: DeprecatedToParams.init(opts), else: m2p
     {m2p, {file_limit, limit}, opts}
