@@ -4,9 +4,38 @@
 
 ### Enhancements
 
-  * [Plug.Router] Add the `query/3` macro for routing HTTP QUERY (RFC 10008) requests
-  * [Plug.Parsers] Parse request bodies for the HTTP QUERY method (RFC 10008)
+  * [Plug.Conn.Status] Use the RFC 9110 reason phrases for 413, 414, and 416, keeping the previous atoms as aliases
   * [Plug.CSRFProtection] Treat the safe, idempotent HTTP QUERY method (RFC 10008) as unprotected
+  * [Plug.Parsers] Parse request bodies for the HTTP QUERY method (RFC 10008)
+  * [Plug.Router] Add the `query/3` macro for routing HTTP QUERY (RFC 10008) requests
+  * [Plug.Static] Use weak comparison and accept lists and `*` in `If-None-Match`
+
+### Bug fixes
+
+  * [Plug.Conn] Raise in `upgrade_adapter/3` if the adapter returns any error tuple
+  * [Plug.Static] Ignore `Range` unless `If-Range` matches the ETag
+
+### Optimizations
+
+  * [Plug.Conn.Cookies] Avoid sub-binary allocations and backtracking when decoding cookies
+  * [Plug.Conn.Query] Avoid redundant nesting checks when splitting keys
+  * [Plug.Conn.Utils] Avoid per-byte binary construction and backtracking in `token/1`
+  * [Plug.MethodOverride] Optimize method overriding
+  * [Plug.Router] Optimize path splitting
+  * [Plug.Static] Optimize path validation and encoding negotiation
+
+## v1.20.5 (2026-12-10)
+
+### Security
+
+  * [Plug.Conn.Query] Limit the amount of parameters parsed in a query (CVE-2026-130409)
+  * [Plug.Parsers.JSON] Limit the amount of heap memory used when decoding (CVE-2026-130409)
+  * [Plug.Parsers.MULTIPART] Limit the amount of headers in each multipart (CVE-2026-135639)
+
+### Deprecations
+
+  * [Plug.Conn.Query] `decode/4` is deprecated in favor of `decode/3`
+  * [Plug.Parsers.MULTIPART] `multipart_to_params` must be a module for streaming decoding rather than a MFA
 
 ## v1.20.4 (2026-11-17)
 
