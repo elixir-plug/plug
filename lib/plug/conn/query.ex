@@ -117,7 +117,7 @@ defmodule Plug.Conn.Query do
       %{"user" => %{"email" => "jane@example.com", "name" => "jane"}}
 
       iex> decode("a[b][c]=1", %{}, max_params: 2)
-      ** (Plug.Conn.InvalidQueryError) maximum number of query params is 2, got a query with more params...
+      ** (Plug.Conn.InvalidQueryError) maximum number of query params is 2, got a query with more params. To accept more, increase the :max_params option
 
   The decoder stores an entry for each param, so its memory usage grows with
   the number of params rather than with the size of the query. A query with
