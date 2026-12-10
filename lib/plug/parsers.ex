@@ -6,8 +6,9 @@ defmodule Plug.Parsers do
 
     defexception message:
                    "the request is too large. If you are willing to process " <>
-                     "larger requests, please give a :length to Plug.Parsers " <>
-                     "(or a :file_length for multipart file uploads)",
+                     "larger requests, increase the :length option of the relevant " <>
+                     "parser, such as parsers: [{:json, length: 2_000_000}], or the " <>
+                     ":file_length option of the multipart parser for file uploads",
                  plug_status: 413
   end
 
@@ -144,19 +145,17 @@ defmodule Plug.Parsers do
            parsers: [:json],
            json_decoder: {Jason, :decode!, [[floats: :decimals]]}
 
-  A common set of shared options given to Plug.Parsers is `:length`,
-  `:read_length` and `:read_timeout`, which customizes the maximum
-  request length you want to accept. For example:
+  Each parser accepts `:length`, `:read_length` and `:read_timeout`, which
+  customize the maximum request length you want to accept. Give them to
+  the parser that needs them, as each parser has its own defaults. For
+  example, to accept JSON bodies of up to 2MB:
 
       plug Plug.Parsers,
-           parsers: [:urlencoded, :json],
-           json_decoder: Jason,
-           length: 2_000_000
+           parsers: [:urlencoded, {:json, length: 2_000_000}],
+           json_decoder: Jason
 
-  However, the above will increase the maximum length of all request
-  types. File uploads are limited separately by the `:file_length`
-  option of the multipart parser, so to accept larger uploads, you
-  can do:
+  File uploads are limited separately by the `:file_length` option of the
+  multipart parser, so to accept larger uploads, you can do:
 
       plug Plug.Parsers,
            parsers: [
@@ -191,8 +190,8 @@ defmodule Plug.Parsers do
       raises `Plug.Parsers.RequestTooLargeError` (413). See the "Limiting
       memory usage" section of `Plug.Parsers.JSON`
 
-  The defaults suit typical forms and APIs. To accept more, raise a limit for
-  the parser that needs it rather than for all parsers:
+  The defaults suit typical forms and APIs. To accept more, raise the limit
+  of the parser that needs it:
 
       plug Plug.Parsers,
            parsers: [
