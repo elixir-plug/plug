@@ -971,6 +971,28 @@ defmodule Plug.ConnTest do
     assert {:error, :too_large, _conn} = read_part_headers(conn, length: 1_000)
   end
 
+  test "read_part_headers/2 rejects headers which discard more than they keep" do
+    make_conn = fn headers ->
+      body = "--deadbeef\r\n" <> headers <> "\r\n\r\nbody"
+
+      conn(:post, "/", body)
+      |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
+    end
+
+    assert {:ok, [{"x", "a"}], _} =
+             read_part_headers(make_conn.("x:" <> String.duplicate(" ", 9) <> "a"))
+
+    assert {:ok, [{"x", "ab"}], _} = read_part_headers(make_conn.("x: a\r\n b"))
+
+    padding = String.duplicate(" ", 1_000)
+    assert {:error, :too_large, _} = read_part_headers(make_conn.("x:" <> padding <> "a"))
+    assert {:error, :too_large, _} = read_part_headers(make_conn.("x" <> padding <> ": a"))
+    assert {:error, :too_large, _} = read_part_headers(make_conn.(":" <> padding <> "\r\nx: a"))
+
+    folds = String.duplicate("\r\n ", 1_000)
+    assert {:error, :too_large, _} = read_part_headers(make_conn.("x: a" <> folds))
+  end
+
   test "read_part_headers/2 limits the number of headers per part" do
     make_conn = fn headers ->
       body = "--deadbeef\r\n" <> headers <> "\r\nbody"

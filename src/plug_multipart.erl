@@ -221,7 +221,27 @@ before_parse_headers(<< "\r\n\r\n", Stream/bits >>, _) ->
   {ok, [], Stream};
 before_parse_headers(<< "\r\n", Stream/bits >>, MaxHeaders) ->
   %% There is a line break right after the boundary, skip it.
-  parse_hd_name(Stream, {[], MaxHeaders}, <<>>).
+  case parse_hd_name(Stream, {[], MaxHeaders}, <<>>) of
+    {ok, Headers, Rest} -> check_dropped(Headers, Rest, byte_size(Stream));
+    Error -> Error
+  end.
+
+%% Whitespace, line folding, and headers without a name are discarded
+%% while parsing, so callers limiting the headers kept in memory would
+%% not account for them. Reject headers which discard more bytes than
+%% they keep, plus a few bytes per line for a short folded value, so
+%% the bytes consumed are about twice the bytes kept at most.
+check_dropped(Headers, Rest, Size) ->
+  {Kept, Lines} = lists:foldl(fun({Name, Value}, {Acc, N}) ->
+    {Acc + byte_size(Name) + byte_size(Value), N + 1}
+  end, {0, 0}, Headers),
+  %% Each header line has a colon and a line break, followed by
+  %% the line break which ends the headers.
+  Dropped = Size - byte_size(Rest) - Kept - 3 * Lines - 2,
+  case Dropped > Kept + 8 * Lines of
+    true -> {error, too_large};
+    false -> {ok, Headers, Rest}
+  end.
 
 parse_hd_name(_, {_, 0}, _) ->
   {error, too_large};

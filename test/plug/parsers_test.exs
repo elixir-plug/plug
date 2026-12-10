@@ -774,6 +774,18 @@ defmodule Plug.ParsersTest do
     refute_received {:decoded, _}
   end
 
+  test "raises when multipart headers are padded with discarded whitespace" do
+    part =
+      "--deadbeef\r\ncontent-disposition:" <>
+        String.duplicate(" ", 50_000) <> "form-data; name=\"x\"\r\n\r\nv\r\n"
+
+    assert_raise Plug.Parsers.RequestTooLargeError, fn ->
+      conn(:post, "/", String.duplicate(part, 100) <> "--deadbeef--\r\n")
+      |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
+      |> parse()
+    end
+  end
+
   test "raises when the headers of many multipart files exceed the length" do
     part =
       "--deadbeef\r\ncontent-disposition: form-data; name=\"file\"; filename=\"foo.txt\"\r\n\r\na\r\n"
