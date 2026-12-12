@@ -371,7 +371,12 @@ defmodule Plug.CSRFProtection do
       skip_csrf_protection?(conn)
   end
 
-  defp header_csrf_token(conn), do: List.first(get_req_header(conn, "x-csrf-token"))
+  defp header_csrf_token(%Plug.Conn{req_headers: req_headers}) do
+    case List.keyfind(req_headers, "x-csrf-token", 0) do
+      {"x-csrf-token", token} -> token
+      nil -> nil
+    end
+  end
 
   defp body_csrf_token(%{body_params: %{"_csrf_token" => csrf_token}}), do: csrf_token
   defp body_csrf_token(_), do: nil
@@ -434,20 +439,22 @@ defmodule Plug.CSRFProtection do
     ensure_csrf_token(conn, session_key, csrf_token)
   end
 
-  defp cross_origin_js?(%Plug.Conn{method: "GET"} = conn),
-    do: not skip_csrf_protection?(conn) and not xhr?(conn) and js_content_type?(conn)
+  defp cross_origin_js?(
+         %Plug.Conn{method: "GET", resp_headers: resp_headers, req_headers: req_headers} = conn
+       ) do
+    not skip_csrf_protection?(conn) and js_content_type?(resp_headers) and not xhr?(req_headers)
+  end
 
   defp cross_origin_js?(%Plug.Conn{}), do: false
 
-  defp js_content_type?(conn) do
-    conn
-    |> get_resp_header("content-type")
-    |> Enum.any?(&String.starts_with?(&1, ~w(text/javascript application/javascript)))
-  end
+  defp js_content_type?([{"content-type", "text/javascript" <> _} | _]), do: true
+  defp js_content_type?([{"content-type", "application/javascript" <> _} | _]), do: true
+  defp js_content_type?([_ | tail]), do: js_content_type?(tail)
+  defp js_content_type?([]), do: false
 
-  defp xhr?(conn) do
-    "XMLHttpRequest" in get_req_header(conn, "x-requested-with")
-  end
+  defp xhr?([{"x-requested-with", "XMLHttpRequest"} | _]), do: true
+  defp xhr?([_ | tail]), do: xhr?(tail)
+  defp xhr?([]), do: false
 
   defp ensure_csrf_token(conn, session_key, csrf_token) do
     Process.delete(:plug_masked_csrf_token)

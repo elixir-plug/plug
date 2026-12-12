@@ -77,13 +77,29 @@ defmodule Plug.Session.COOKIE do
   end
 
   @impl true
-  def get(conn, raw_cookie, opts) do
-    opts = Map.put(opts, :secret_key_base, conn.secret_key_base)
-
-    [opts | opts.rotating_options]
-    |> Enum.find_value(:error, &read_raw_cookie(raw_cookie, &1))
+  def get(conn, raw_cookie, %{rotating_options: []} = opts) do
+    read_raw_cookie(raw_cookie, conn.secret_key_base, opts)
     |> decode(opts.serializer, opts.log)
   end
+
+  def get(conn, raw_cookie, %{rotating_options: rotating_options} = opts) do
+    result =
+      case read_raw_cookie(raw_cookie, conn.secret_key_base, opts) do
+        :error -> read_rotating_cookies(rotating_options, raw_cookie)
+        ok -> ok
+      end
+
+    decode(result, opts.serializer, opts.log)
+  end
+
+  defp read_rotating_cookies([opt | rest], raw_cookie) do
+    case read_raw_cookie(raw_cookie, opt.secret_key_base, opt) do
+      :error -> read_rotating_cookies(rest, raw_cookie)
+      ok -> ok
+    end
+  end
+
+  defp read_rotating_cookies([], _raw_cookie), do: :error
 
   @impl true
   def put(conn, _sid, term, opts) do
@@ -197,21 +213,16 @@ defmodule Plug.Session.COOKIE do
   defp check_serializer(_),
     do: raise(ArgumentError, "cookie store expects :serializer option to be a module")
 
-  defp read_raw_cookie(raw_cookie, opts) do
-    signing_salt = derive(opts.secret_key_base, opts.signing_salt, opts.key_opts)
+  defp read_raw_cookie(raw_cookie, secret_key_base, opts) do
+    signing_salt = derive(secret_key_base, opts.signing_salt, opts.key_opts)
 
     case opts do
       %{encryption_salt: nil} ->
         MessageVerifier.verify(raw_cookie, signing_salt)
 
-      %{encryption_salt: _} ->
-        encryption_salt = derive(opts.secret_key_base, opts.encryption_salt, opts.key_opts)
-
-        MessageEncryptor.decrypt(raw_cookie, encryption_salt, signing_salt)
-    end
-    |> case do
-      :error -> nil
-      result -> result
+      %{encryption_salt: encryption_salt} ->
+        encryption_key = derive(secret_key_base, encryption_salt, opts.key_opts)
+        MessageEncryptor.decrypt(raw_cookie, encryption_key, signing_salt)
     end
   end
 

@@ -72,19 +72,26 @@ defmodule Plug.Session do
   defp fetch_session(config) do
     %{store: store, store_config: store_config, key: key} = config
 
-    fn conn ->
+    fn %Conn{private: private} = conn ->
       {sid, session} =
-        if cookie = Plug.Conn.get_cookies(conn)[key] do
+        if cookie = Map.get(Conn.get_cookies(conn), key) do
           store.get(conn, cookie, store_config)
         else
           {nil, %{}}
         end
 
-      session = Map.merge(session, Map.get(conn.private, :plug_session, %{}))
+      session =
+        case private do
+          %{plug_session: existing} -> Map.merge(session, existing)
+          %{} -> session
+        end
 
-      conn
-      |> Conn.put_private(:plug_session, session)
-      |> Conn.put_private(:plug_session_fetch, :done)
+      private =
+        private
+        |> Map.put(:plug_session, session)
+        |> Map.put(:plug_session_fetch, :done)
+
+      %{conn | private: private}
       |> Conn.register_before_send(before_send(sid, config))
     end
   end
