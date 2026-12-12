@@ -16,6 +16,7 @@ For security reasons, we are changing the defaults for parsing:
   * [Plug.Parsers] Parse request bodies for the HTTP QUERY method (RFC 10008)
   * [Plug.Parsers.MULTIPART] Add `:file_length` to limit uploaded files separately from `:length`. It defaults to 8MB, or to `:length` if only `:length` is given
   * [Plug.Router] Add the `query/3` macro for routing HTTP QUERY (RFC 10008) requests
+  * [Plug.Router] Support a trailing `*` in `:host` to match any remaining bytes, such as `host: "appname-*"`
   * [Plug.Static] Use weak comparison and accept lists and `*` in `If-None-Match`
 
 ### Bug fixes
@@ -31,6 +32,14 @@ For security reasons, we are changing the defaults for parsing:
   * [Plug.MethodOverride] Optimize method overriding
   * [Plug.Router] Optimize path splitting
   * [Plug.Static] Optimize path validation and encoding negotiation
+
+## v1.20.6 (2026-12-12)
+
+### Bug fixes
+
+  * [Plug.CSRFProtection] Raise in `get_csrf_token_for/1` for URLs which browsers may resolve to a different host, instead of returning a generic token
+  * [Plug.Conn] Handle escaped quotes when splitting parameters in `params/1`
+  * [Plug.Parsers.MULTIPART] Reject line breaks in multipart part header names and values
 
 ## v1.20.5 (2026-12-10)
 
