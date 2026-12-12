@@ -1047,6 +1047,21 @@ defmodule Plug.ConnTest do
     end
   end
 
+  test "multipart header names and values cannot contain line breaks" do
+    for headers <- [
+          "foo\nbar: baz",
+          "foo\rbar: baz",
+          "foo\r\nbar: baz",
+          "x-no-colon\r\n\r\nbody: has-colon",
+          "foo: bar\nbaz",
+          "foo: bar\rbaz"
+        ] do
+      assert_raise ErlangError, ~r/invalid_header_(name|value)/, fn ->
+        :plug_multipart.parse_headers("--deadbeef\r\n#{headers}\r\n\r\n", "deadbeef", 10)
+      end
+    end
+  end
+
   # Feeds the multipart parser the way read_part_headers/2 does
   defp parse_split_headers(data, body, size) do
     {chunk, body} = String.split_at(body, size)

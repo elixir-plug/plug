@@ -225,6 +225,8 @@ before_parse_headers(<< "\r\n", Stream/bits >>, MaxHeaders) ->
 
 parse_hd_name(_, {_, 0}, _) ->
   {error, too_large};
+parse_hd_name(<< C, _/bits >>, _, _) when C =:= $\r; C =:= $\n ->
+  error(invalid_header_name);
 parse_hd_name(<< C, Rest/bits >>, H, SoFar) ->
   case C of
     $: -> parse_hd_before_value(Rest, H, SoFar);
@@ -254,8 +256,12 @@ parse_hd_value(<< $\r, Rest/bits >>, {Headers, Remaining}, Name, SoFar) ->
     << $\n, C, Rest2/bits >> when C =:= $\s; C =:= $\t ->
       parse_hd_value(Rest2, {Headers, Remaining}, Name, SoFar);
     << $\n, Rest2/bits >> ->
-      parse_hd_name(Rest2, {add_header(Name, SoFar, Headers), next_header(Remaining)}, <<>>)
+      parse_hd_name(Rest2, {add_header(Name, SoFar, Headers), next_header(Remaining)}, <<>>);
+    _ ->
+      error(invalid_header_value)
   end;
+parse_hd_value(<< $\n, _/bits >>, _, _, _) ->
+  error(invalid_header_value);
 parse_hd_value(<< C, Rest/bits >>, H, N, SoFar) ->
   parse_hd_value(Rest, H, N, << SoFar/binary, C >>).
 

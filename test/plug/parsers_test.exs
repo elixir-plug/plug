@@ -601,6 +601,17 @@ defmodule Plug.ParsersTest do
       conn = parse_multipart(multipart_part(~S[name="field"; x="a\"; filename=b; y="]), [])
       assert conn.body_params["field"] == "hello"
     end
+
+    test "rejects line breaks in header values" do
+      for body <- [
+            multipart_part(~s[name="role\nadmin"]),
+            multipart_part(~s[name="upload"; filename="safe.txt\nforged"]),
+            multipart_part(~s[name="upload"; filename="safe.txt"], "text/plain\nforged")
+          ] do
+        exception = assert_raise Plug.Parsers.ParseError, fn -> parse_multipart(body, []) end
+        assert Plug.Exception.status(exception) == 400
+      end
+    end
   end
 
   describe "max_params" do
