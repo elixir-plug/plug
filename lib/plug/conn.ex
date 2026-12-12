@@ -291,6 +291,8 @@ defmodule Plug.Conn do
     defexception message: "query string is invalid", plug_status: 400
   end
 
+  import Bitwise, only: [band: 2, bor: 2, bxor: 2]
+
   alias Plug.Conn
   @epoch {{1970, 1, 1}, {0, 0, 0}}
   @already_sent {:plug_conn, :sent}
@@ -332,6 +334,11 @@ defmodule Plug.Conn do
 
   """
   @spec merge_assigns(t, Enumerable.t()) :: t
+  def merge_assigns(%Conn{assigns: assigns} = conn, new)
+      when is_map(new) and not is_struct(new) do
+    %{conn | assigns: Map.merge(assigns, new)}
+  end
+
   def merge_assigns(%Conn{assigns: assigns} = conn, new) do
     %{conn | assigns: Enum.into(new, assigns)}
   end
@@ -386,6 +393,11 @@ defmodule Plug.Conn do
 
   """
   @spec merge_private(t, Enumerable.t()) :: t
+  def merge_private(%Conn{private: private} = conn, new)
+      when is_map(new) and not is_struct(new) do
+    %{conn | private: Map.merge(private, new)}
+  end
+
   def merge_private(%Conn{private: private} = conn, new) do
     %{conn | private: Enum.into(new, private)}
   end
@@ -772,7 +784,7 @@ defmodule Plug.Conn do
       Enum.reduce(headers, current, fn {key, value}, acc
                                        when is_binary(key) and is_binary(value) ->
         validate_req_header!(adapter, key)
-        List.keystore(acc, key, 0, {key, value})
+        put_header(acc, key, value)
       end)
 
     %{conn | req_headers: headers}
@@ -811,7 +823,7 @@ defmodule Plug.Conn do
   def put_req_header(%Conn{adapter: adapter, req_headers: headers} = conn, key, value)
       when is_binary(key) and is_binary(value) do
     validate_req_header!(adapter, key)
-    %{conn | req_headers: List.keystore(headers, key, 0, {key, value})}
+    %{conn | req_headers: put_header(headers, key, value)}
   end
 
   @doc """
@@ -918,7 +930,7 @@ defmodule Plug.Conn do
       when is_binary(key) and is_binary(value) do
     validate_header_key_normalized_if_test!(adapter, key)
     validate_header_key_value!(key, value)
-    %{conn | resp_headers: List.keystore(headers, key, 0, {key, value})}
+    %{conn | resp_headers: put_header(headers, key, value)}
   end
 
   @doc ~S"""
@@ -995,7 +1007,7 @@ defmodule Plug.Conn do
                                        when is_binary(key) and is_binary(value) ->
         validate_header_key_normalized_if_test!(adapter, key)
         validate_header_key_value!(key, value)
-        List.keystore(acc, key, 0, {key, value})
+        put_header(acc, key, value)
       end)
 
     %{conn | resp_headers: headers}
@@ -1106,6 +1118,17 @@ defmodule Plug.Conn do
   """
   @spec fetch_query_params(t, Keyword.t()) :: t
   def fetch_query_params(conn, opts \\ [])
+
+  def fetch_query_params(
+        %Conn{query_params: %Unfetched{}, query_string: "", params: %Unfetched{}} = conn,
+        []
+      ) do
+    %{conn | query_params: %{}, params: %{}}
+  end
+
+  def fetch_query_params(%Conn{query_params: %Unfetched{}, query_string: ""} = conn, []) do
+    %{conn | query_params: %{}}
+  end
 
   def fetch_query_params(%Conn{query_params: %Unfetched{}} = conn, opts) do
     %{params: params, query_string: query_string} = conn
@@ -1583,21 +1606,20 @@ defmodule Plug.Conn do
 
   def fetch_cookies(%Conn{req_cookies: %Unfetched{}} = conn, opts) do
     %{resp_cookies: resp_cookies, req_headers: req_headers} = conn
-
-    req_cookies =
-      for {"cookie", cookie} <- req_headers,
-          kv <- Plug.Conn.Cookies.decode(cookie),
-          into: %{},
-          do: kv
+    req_cookies = decode_req_cookies(req_headers, nil)
 
     cookies =
-      Enum.reduce(resp_cookies, req_cookies, fn {key, opts}, acc ->
-        if value = Map.get(opts, :value) do
-          Map.put(acc, key, value)
-        else
-          Map.delete(acc, key)
-        end
-      end)
+      if resp_cookies == %{} do
+        req_cookies
+      else
+        Enum.reduce(resp_cookies, req_cookies, fn {key, opts}, acc ->
+          if value = Map.get(opts, :value) do
+            Map.put(acc, key, value)
+          else
+            Map.delete(acc, key)
+          end
+        end)
+      end
 
     fetch_cookies(%{conn | req_cookies: req_cookies, cookies: cookies}, opts)
   end
@@ -1627,6 +1649,18 @@ defmodule Plug.Conn do
 
     %{conn | cookies: cookies}
   end
+
+  defp decode_req_cookies([{"cookie", cookie} | rest], nil) do
+    decode_req_cookies(rest, Plug.Conn.Cookies.decode(cookie))
+  end
+
+  defp decode_req_cookies([{"cookie", cookie} | rest], acc) do
+    decode_req_cookies(rest, Map.merge(acc, Plug.Conn.Cookies.decode(cookie)))
+  end
+
+  defp decode_req_cookies([_ | rest], acc), do: decode_req_cookies(rest, acc)
+  defp decode_req_cookies([], nil), do: %{}
+  defp decode_req_cookies([], acc), do: acc
 
   defp verify_or_decrypt(names, req_cookies, cookies, fun) do
     names
@@ -1930,26 +1964,59 @@ defmodule Plug.Conn do
   @doc """
   Returns the full request URL.
   """
-  def request_url(%Conn{} = conn) do
-    IO.iodata_to_binary([
-      to_string(conn.scheme),
-      "://",
-      conn.host,
-      request_url_port(conn.scheme, conn.port),
-      conn.request_path,
-      request_url_qs(conn.query_string)
-    ])
+  def request_url(%Conn{
+        scheme: scheme,
+        host: host,
+        port: port,
+        request_path: request_path,
+        query_string: query_string
+      }) do
+    scheme_str =
+      case scheme do
+        :http -> "http"
+        :https -> "https"
+        other -> to_string(other)
+      end
+
+    port_str =
+      case {scheme, port} do
+        {:http, 80} -> ""
+        {:https, 443} -> ""
+        _ -> ":" <> Integer.to_string(port)
+      end
+
+    case query_string do
+      "" -> "#{scheme_str}://#{host}#{port_str}#{request_path}"
+      qs -> "#{scheme_str}://#{host}#{port_str}#{request_path}?#{qs}"
+    end
   end
 
   ## Helpers
 
-  defp run_before_send(%Conn{private: private} = conn, new) do
-    conn = Enum.reduce(private[:before_send] || [], %{conn | state: new}, & &1.(&2))
+  defp put_header([{key, _} | tail], key, value), do: [{key, value} | tail]
+  defp put_header([head | tail], key, value), do: [head | put_header(tail, key, value)]
+  defp put_header([], key, value), do: [{key, value}]
+
+  defp run_before_send(%Conn{private: %{before_send: [_ | _] = callbacks}} = conn, new) do
+    conn = Enum.reduce(callbacks, %{conn | state: new}, & &1.(&2))
 
     if conn.state != new do
       raise ArgumentError, "cannot send/change response from run_before_send callback"
     end
 
+    merge_resp_cookies_into_headers(conn)
+  end
+
+  defp run_before_send(%Conn{} = conn, new) do
+    conn = if conn.state == new, do: conn, else: %{conn | state: new}
+    merge_resp_cookies_into_headers(conn)
+  end
+
+  defp merge_resp_cookies_into_headers(%Conn{resp_cookies: cookies} = conn) when cookies == %{} do
+    conn
+  end
+
+  defp merge_resp_cookies_into_headers(%Conn{} = conn) do
     %{conn | resp_headers: merge_headers(conn.resp_headers, conn.resp_cookies)}
   end
 
@@ -2023,32 +2090,46 @@ defmodule Plug.Conn do
   defp normalized_header_key?(_), do: false
 
   defp validate_header_key_value!(key, value) do
-    case :binary.match(key, [":", "\n", "\r", "\x00"]) do
-      {_, _} ->
-        raise InvalidHeaderError,
-              "header #{inspect(key)} contains a control feed (\\r), colon (:), newline (\\n) or null (\\x00)"
-
-      :nomatch ->
-        key
+    unless valid_header_key?(key) do
+      raise InvalidHeaderError,
+            "header #{inspect(key)} contains a control feed (\\r), colon (:), newline (\\n) or null (\\x00)"
     end
 
-    case :binary.match(value, ["\n", "\r", "\x00"]) do
-      {_, _} ->
-        raise InvalidHeaderError,
-              "value for header #{inspect(key)} contains control feed (\\r), newline (\\n) or null (\\x00)" <>
-                ": #{inspect(value)}"
-
-      :nomatch ->
-        value
+    if valid_header_value?(value) do
+      value
+    else
+      raise InvalidHeaderError,
+            "value for header #{inspect(key)} contains control feed (\\r), newline (\\n) or null (\\x00)" <>
+              ": #{inspect(value)}"
     end
   end
 
-  defp request_url_port(:http, 80), do: ""
-  defp request_url_port(:https, 443), do: ""
-  defp request_url_port(_, port), do: [?:, Integer.to_string(port)]
+  # 56-bit SWAR fast path: accepts 7 bytes at once when every byte is in 16..127
+  # (excluding 0, ?\n, ?\r) and none equals ?: (0x3A). Any byte outside that range
+  # sets bit 7 of its lane and falls through to the byte-by-byte clauses below.
+  defp valid_header_key?(<<w::56, t::bits>>)
+       when band(
+              bor(
+                bor(w, w - 0x10101010101010),
+                bxor(w, 0x3A3A3A3A3A3A3A) - 0x01010101010101
+              ),
+              0x80808080808080
+            ) == 0,
+       do: valid_header_key?(t)
 
-  defp request_url_qs(""), do: ""
-  defp request_url_qs(qs), do: [??, qs]
+  defp valid_header_key?(<<h, _::bits>>) when h in [?:, ?\n, ?\r, 0], do: false
+  defp valid_header_key?(<<_, t::bits>>), do: valid_header_key?(t)
+  defp valid_header_key?(<<>>), do: true
+
+  # 56-bit SWAR fast path: accepts 7 bytes at once when every byte is in 16..127
+  # (excluding 0, ?\n, ?\r). Bytes outside 16..127 fall through to byte-by-byte check.
+  defp valid_header_value?(<<w::56, t::bits>>)
+       when band(bor(w, w - 0x10101010101010), 0x80808080808080) == 0,
+       do: valid_header_value?(t)
+
+  defp valid_header_value?(<<h, _::bits>>) when h in [?\n, ?\r, 0], do: false
+  defp valid_header_value?(<<_, t::bits>>), do: valid_header_value?(t)
+  defp valid_header_value?(<<>>), do: true
 end
 
 defimpl Inspect, for: Plug.Conn do
