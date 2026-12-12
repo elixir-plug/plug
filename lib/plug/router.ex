@@ -349,9 +349,12 @@ defmodule Plug.Router do
 
   `match/3` and the other route macros accept the following options:
 
-    * `:host` - the host which the route should match. Defaults to `nil`,
-      meaning no host match, but can be a string like "example.com" or a
-      string ending with ".", like "subdomain." for a subdomain match.
+    * `:host` - defaults to `nil`, which matches any host. A string like
+      `"example.com"` matches exactly. A trailing dot matches a prefix
+      including the dot, as in `"subdomain."`. A trailing `*` matches any
+      remaining bytes, including an empty suffix. For example,
+      `host: "appname-*"` matches both `"appname-123.example.com"` and
+      `"appname-"` without restricting the domain.
 
     * `:private` - assigns values to `conn.private` for use in the match
 

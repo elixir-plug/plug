@@ -90,6 +90,7 @@ defmodule Plug.RouterTest do
 
     get "/", host: "foo.bar", do: resp(conn, 200, "foo.bar root")
     get "/", host: "foo.", do: resp(conn, 200, "foo.* root")
+    get "/", host: "appname-*", do: resp(conn, 200, "appname-* root")
     forward "/", to: Forward, host: "foo."
 
     get "/" do
@@ -432,6 +433,18 @@ defmodule Plug.RouterTest do
   test "dispatches based on host" do
     conn = call(Sample, conn(:get, "http://foo.bar/"))
     assert conn.resp_body == "foo.bar root"
+
+    conn = call(Sample, conn(:get, "http://foo.bar.example.com/"))
+    assert conn.resp_body == "foo.* root"
+
+    conn = call(Sample, conn(:get, "http://appname-123.example.com/"))
+    assert conn.resp_body == "appname-* root"
+
+    conn = call(Sample, conn(:get, "http://appname-/"))
+    assert conn.resp_body == "appname-* root"
+
+    conn = call(Sample, conn(:get, "http://appname.example.com/"))
+    assert conn.resp_body == "root"
 
     conn = call(Sample, conn(:get, "http://foo.other/"))
     assert conn.resp_body == "foo.* root"
