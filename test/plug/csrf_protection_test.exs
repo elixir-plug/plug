@@ -111,6 +111,45 @@ defmodule Plug.CSRFProtectionTest do
     assert CSRFProtection.get_csrf_token_for("http://www.example.com") != host_token
   end
 
+  test "relative URLs get the generic token" do
+    Process.put(:plug_csrf_token_per_host, %{secret_key_base: @secret})
+    token = CSRFProtection.get_csrf_token()
+
+    for url <- ["", "foo", "foo/bar", "?a=1", "#top", "/foo?a=1"] do
+      assert CSRFProtection.get_csrf_token_for(url) == token
+    end
+  end
+
+  test "raises on URLs which browsers may resolve to another host" do
+    Process.put(:plug_csrf_token_per_host, %{secret_key_base: @secret})
+
+    for url <- [
+          "/\\evil.example",
+          "\\\\evil.example",
+          "/\t/evil.example",
+          "/\n/evil.example",
+          "/\r/evil.example",
+          " //evil.example",
+          "\t//evil.example",
+          "\x00//evil.example",
+          "https://evil.example\\@www.example.com"
+        ] do
+      assert_raise ArgumentError, ~r/unsafe characters detected/, fn ->
+        CSRFProtection.get_csrf_token_for(url)
+      end
+    end
+
+    for url <- ["http:evil.example", "https:/evil.example", "mailto:foo@example.com"] do
+      assert_raise ArgumentError, ~r/expected a relative URL or a URL with a host/, fn ->
+        CSRFProtection.get_csrf_token_for(url)
+      end
+    end
+
+    assert_raise ArgumentError, ~r/unsafe characters detected/, fn ->
+      CSRFProtection.get_csrf_token_for(%URI{path: "/\\evil.example"})
+    end
+  end
+
   test "cannot generate token from missing host in process" do
     msg = ~r|invoked in a separate process than the one that started the request|
 
