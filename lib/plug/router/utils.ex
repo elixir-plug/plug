@@ -38,7 +38,8 @@ defmodule Plug.Router.Utils do
   (provided via the `:host`) option.
 
   If `host` is `nil`, a wildcard match (`_`) will be returned. If `host` ends
-  with a dot, a match like `"host." <> _` will be returned.
+  with a dot, a match like `"host." <> _` will be returned. A trailing `*`
+  produces the same prefix match with the final `*` removed.
 
   ## Examples
 
@@ -54,9 +55,18 @@ defmodule Plug.Router.Utils do
   """
   def build_host_match(host) do
     cond do
-      is_nil(host) -> quote do: _
-      String.ends_with?(host, ".") -> quote do: unquote(host) <> _
-      is_binary(host) -> host
+      is_nil(host) ->
+        quote do: _
+
+      String.ends_with?(host, ".") ->
+        quote do: unquote(host) <> _
+
+      String.ends_with?(host, "*") ->
+        prefix = String.replace_suffix(host, "*", "")
+        quote do: unquote(prefix) <> _
+
+      is_binary(host) ->
+        host
     end
   end
 
