@@ -851,6 +851,22 @@ defmodule Plug.ParsersTest do
     end
   end
 
+  describe "multipart part headers" do
+    defp multipart_part(disposition, content_type \\ "text/plain") do
+      "--deadbeef\r\ncontent-disposition: form-data; #{disposition}\r\n" <>
+        "content-type: #{content_type}\r\n\r\nhello\r\n--deadbeef--\r\n"
+    end
+
+    test "handles escaped quotes in content-disposition parameters" do
+      conn = parse_multipart(multipart_part(~S[name="field"; filename="a\"; x=b"]), [])
+      assert %Plug.Upload{filename: ~S[a"; x=b]} = conn.body_params["field"]
+
+      conn = parse_multipart(multipart_part(~S[name="field"; x="a\"; filename=b; y="]), [])
+      assert conn.body_params["field"] == "hello"
+    end
+
+  end
+
   describe "max_params" do
     defp multipart_parts(names) do
       Enum.map_join(names, fn

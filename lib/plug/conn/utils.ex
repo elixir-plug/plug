@@ -168,6 +168,9 @@ defmodule Plug.Conn.Utils do
       iex> params("foo=")
       %{}
 
+      iex> params(~S[foo="bar\"; baz=bat"; key=value])
+      %{"foo" => ~S[bar"; baz=bat], "key" => "value"}
+
   """
   @spec params(binary) :: params
   def params(t) do
@@ -364,6 +367,10 @@ defmodule Plug.Conn.Utils do
 
   defp downcase_char(char) when char in @upper, do: char + 32
   defp downcase_char(char), do: char
+
+  defp split_semicolon(<<?\\, _, rest::binary>>, original, start, acc, true, len) do
+    split_semicolon(rest, original, start, acc, true, len + 2)
+  end
 
   defp split_semicolon(<<?", rest::binary>>, original, start, acc, quoted?, len) do
     split_semicolon(rest, original, start, acc, not quoted?, len + 1)
