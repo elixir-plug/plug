@@ -9,12 +9,52 @@ end
 defmodule Plug.Router.Utils do
   @moduledoc false
 
+  import Bitwise, only: [band: 2, bnot: 1, bxor: 2]
+
   @doc """
   Decodes path information for dispatching.
   """
   def decode_path_info!(conn) do
-    Enum.map(conn.path_info, &URI.decode/1)
+    decode_path_segments(conn.path_info)
   end
+
+  defp decode_path_segments([]), do: []
+
+  defp decode_path_segments(segments) do
+    if all_clean_segments?(segments) do
+      segments
+    else
+      decode_dirty_segments(segments)
+    end
+  end
+
+  defp all_clean_segments?([seg | rest]) do
+    no_percent?(seg) and all_clean_segments?(rest)
+  end
+
+  defp all_clean_segments?([]), do: true
+
+  defp decode_dirty_segments([seg | rest]) do
+    decoded = if no_percent?(seg), do: seg, else: URI.decode(seg)
+    [decoded | decode_dirty_segments(rest)]
+  end
+
+  defp decode_dirty_segments([]), do: []
+
+  # 56-bit SWAR (Mycroft zero-byte check): true if none of the 7 bytes is ?% (0x25).
+  defp no_percent?(<<w::56, t::bits>>)
+       when band(
+              band(
+                bxor(w, 0x25252525252525) - 0x01010101010101,
+                bnot(bxor(w, 0x25252525252525))
+              ),
+              0x80808080808080
+            ) == 0,
+       do: no_percent?(t)
+
+  defp no_percent?(<<?%, _::bits>>), do: false
+  defp no_percent?(<<_, t::bits>>), do: no_percent?(t)
+  defp no_percent?(<<>>), do: true
 
   @doc """
   Converts a given method to its connection representation.
@@ -224,18 +264,34 @@ defmodule Plug.Router.Utils do
               if suffix == "" do
                 {post_match, guards}
               else
+                suffix_size = byte_size(suffix)
+
                 guard =
                   quote do
                     binary_part(
                       unquote(var),
-                      byte_size(unquote(var)) - unquote(byte_size(suffix)),
-                      unquote(byte_size(suffix))
+                      byte_size(unquote(var)) - unquote(suffix_size),
+                      unquote(suffix_size)
                     ) == unquote(suffix)
                   end
 
                 trim =
                   quote do
-                    unquote(var) = String.trim_trailing(unquote(var), unquote(suffix))
+                    unquote(var) =
+                      if byte_size(unquote(var)) >= unquote(suffix_size * 2) and
+                           binary_part(
+                             unquote(var),
+                             byte_size(unquote(var)) - unquote(suffix_size * 2),
+                             unquote(suffix_size)
+                           ) == unquote(suffix) do
+                        String.trim_trailing(unquote(var), unquote(suffix))
+                      else
+                        binary_part(
+                          unquote(var),
+                          0,
+                          byte_size(unquote(var)) - unquote(suffix_size)
+                        )
+                      end
                   end
 
                 {[trim | post_match], [guard | guards]}

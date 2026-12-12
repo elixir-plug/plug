@@ -121,4 +121,24 @@ defmodule Plug.Router.UtilsTest do
                  "globs (*var) cannot be followed by suffixes, got: \"*bar-baz\"",
                  fn -> build_path_match("/foo/*bar-baz") end
   end
+
+  test "decode_path_info!/1 across 7-byte chunk boundaries" do
+    assert R.decode_path_info!(%{path_info: []}) == []
+    assert R.decode_path_info!(%{path_info: ["api", "v1", "users"]}) == ["api", "v1", "users"]
+
+    base = "abcdefghijklmnop"
+
+    for pos <- 0..15 do
+      prefix = binary_part(base, 0, pos)
+      suffix = binary_part(base, pos + 1, 15 - pos)
+      encoded = prefix <> "%20" <> suffix
+      expected = prefix <> " " <> suffix
+      assert R.decode_path_info!(%{path_info: ["clean", encoded]}) == ["clean", expected]
+
+      for clean <- [<<0>>, "$", "&", <<127>>, <<128>>, <<255>>, "é"] do
+        seg = prefix <> clean <> suffix
+        assert R.decode_path_info!(%{path_info: [seg]}) == [seg]
+      end
+    end
+  end
 end

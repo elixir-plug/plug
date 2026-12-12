@@ -583,23 +583,13 @@ defmodule Plug.Router do
       route = Plug.Router.__route__(method, path, guards, options)
       {conn, method, match, post_match, params, host, guards, private, assigns} = route
 
+      conn_update =
+        Plug.Router.__compile_conn_update__(conn, params, private, assigns, path, callback)
+
       defp do_match(unquote(conn), unquote(method), unquote(match), unquote(host))
            when unquote(guards) do
         unquote_splicing(post_match)
-        unquote(private)
-        unquote(assigns)
-
-        params = unquote({:%{}, [], params})
-
-        merge_params = fn
-          %Plug.Conn.Unfetched{} -> params
-          fetched -> Map.merge(fetched, params)
-        end
-
-        conn = update_in(unquote(conn).params, merge_params)
-        conn = update_in(conn.path_params, merge_params)
-
-        Plug.Router.__put_route__(conn, unquote(path), unquote(callback))
+        unquote(conn_update)
       end
     end
   end
@@ -639,11 +629,96 @@ defmodule Plug.Router do
 
   defp expand_alias(other, _env), do: other
 
+  @doc false
+  def __compile_conn_update__(conn, params, private_opt, assigns_opt, path, callback) do
+    private_expr =
+      if private_opt do
+        quote do
+          conn_private = Map.merge(conn_private, unquote(private_opt))
+        end
+      end
+
+    {assigns_bind, assigns_update} =
+      if assigns_opt do
+        {
+          quote(do: conn_assigns = Map.merge(unquote(conn).assigns, unquote(assigns_opt))),
+          [assigns: quote(do: conn_assigns)]
+        }
+      else
+        {nil, []}
+      end
+
+    route_expr =
+      quote do
+        route_path =
+          case conn_private do
+            %{plug_route: {base_path, _}} -> base_path <> unquote(path)
+            _ -> unquote(path)
+          end
+
+        conn_private = Map.put(conn_private, :plug_route, {route_path, unquote(callback)})
+      end
+
+    struct_updates =
+      [
+        params: quote(do: conn_params),
+        path_params: quote(do: conn_path_params),
+        private: quote(do: conn_private)
+      ] ++ assigns_update
+
+    params_expr =
+      if params == [] do
+        quote do
+          conn_params =
+            case conn_params do
+              %Plug.Conn.Unfetched{} -> %{}
+              fetched -> fetched
+            end
+
+          conn_path_params =
+            case conn_path_params do
+              %Plug.Conn.Unfetched{} -> %{}
+              fetched -> fetched
+            end
+        end
+      else
+        quote do
+          params = unquote({:%{}, [], params})
+
+          conn_params =
+            case conn_params do
+              %Plug.Conn.Unfetched{} -> params
+              fetched -> Map.merge(fetched, params)
+            end
+
+          conn_path_params =
+            case conn_path_params do
+              %Plug.Conn.Unfetched{} -> params
+              fetched -> Map.merge(fetched, params)
+            end
+        end
+      end
+
+    extra_exprs = Enum.reject([private_expr, assigns_bind], &is_nil/1)
+
+    quote do
+      %Plug.Conn{
+        params: conn_params,
+        path_params: conn_path_params,
+        private: conn_private
+      } = unquote(conn)
+
+      unquote_splicing(extra_exprs)
+      unquote(route_expr)
+      unquote(params_expr)
+
+      %{unquote(conn) | unquote_splicing(struct_updates)}
+    end
+  end
+
   defp extract_merger(options, key) when is_list(options) do
     if option = Keyword.get(options, key) do
-      quote do
-        conn = update_in(conn.unquote(key), &Map.merge(&1, unquote(Macro.escape(option))))
-      end
+      Macro.escape(option)
     end
   end
 
