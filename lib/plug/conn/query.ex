@@ -169,62 +169,236 @@ defmodule Plug.Conn.Query do
           %{optional(String.t()) => term()}
   def decode(query, initial \\ [], opts \\ [])
 
+  def decode(query, initial, []) do
+    decode_query(query, initial, Plug.Conn.InvalidQueryError, true, @max_params)
+  end
+
   def decode(query, initial, opts) when is_list(opts) do
     invalid_exception = Keyword.get(opts, :invalid_exception, Plug.Conn.InvalidQueryError)
     validate_utf8 = Keyword.get(opts, :validate_utf8, true)
-    decode_query(query, initial, invalid_exception, validate_utf8, decode_init(opts))
+    max_params = validate_max_params!(Keyword.get(opts, :max_params, @max_params))
+    decode_query(query, initial, invalid_exception, validate_utf8, max_params)
   end
 
   def decode(query, initial, invalid_exception) when is_atom(invalid_exception) do
-    decode_query(query, initial, invalid_exception, true, decode_init())
+    decode_query(query, initial, invalid_exception, true, @max_params)
   end
 
   @deprecated "Use decode/3 with options"
   def decode(query, initial, invalid_exception, validate_utf8) do
-    decode_query(query, initial, invalid_exception, validate_utf8, decode_init())
+    decode_query(query, initial, invalid_exception, validate_utf8, @max_params)
   end
 
-  defp decode_query("", initial, _invalid_exception, _validate_utf8, _decoder) do
-    Map.new(initial)
-  end
+  defp decode_query("", initial, _invalid_exception, _validate_utf8, _max_params)
+       when initial === [] or initial === %{},
+       do: %{}
 
-  defp decode_query(query, initial, invalid_exception, validate_utf8, decoder)
+  defp decode_query("", initial, _invalid_exception, _validate_utf8, _max_params),
+    do: Map.new(initial)
+
+  defp decode_query(query, initial, invalid_exception, validate_utf8, max_params)
        when is_binary(query) do
-    query
-    |> decode_www_pairs(:binary.compile_pattern("&"), decoder, invalid_exception, validate_utf8)
-    |> decode_done(initial)
+    ctx = {max_params, invalid_exception, validate_utf8, initial}
+    decode_flat_key(query, query, 0, 0, [], 0, ctx)
   end
 
-  # Split off one pair at a time. Splitting the whole query upfront would build
-  # a list with an element per pair, which can be much larger than the query.
-  defp decode_www_pairs(query, pattern, decoder, invalid_exception, validate_utf8) do
-    case :binary.split(query, pattern) do
-      [pair, rest] ->
-        decoder = decode_www_pair(pair, decoder, invalid_exception, validate_utf8)
-        decode_www_pairs(rest, pattern, decoder, invalid_exception, validate_utf8)
+  # Single-pass flat fast path: scans clean ASCII keys without brackets, `%`, or `+`.
+  defp decode_flat_key(<<?&, rest::binary>>, orig, start, 0, acc, count, ctx) do
+    decode_flat_key(rest, orig, start + 1, 0, acc, count, ctx)
+  end
 
-      [pair] ->
-        decode_www_pair(pair, decoder, invalid_exception, validate_utf8)
+  defp decode_flat_key(<<?&, rest::binary>>, orig, start, len, acc, count, {max, _, _, _} = ctx) do
+    count = count + 1
+    check_params!(count, max)
+    key = binary_part(orig, start, len)
+    decode_flat_key(rest, orig, start + len + 1, 0, [{key, ""} | acc], count, ctx)
+  end
+
+  defp decode_flat_key(<<?=, rest::binary>>, orig, start, len, acc, count, ctx) do
+    key = binary_part(orig, start, len)
+    decode_flat_val(rest, orig, start + len + 1, 0, key, acc, count, ctx)
+  end
+
+  defp decode_flat_key(<<b, rest::binary>>, orig, start, len, acc, count, ctx)
+       when b <= 127 and b != ?% and b != ?+ and b != ?[ do
+    decode_flat_key(rest, orig, start, len + 1, acc, count, ctx)
+  end
+
+  defp decode_flat_key(
+         <<?[, rest::binary>>,
+         orig,
+         start,
+         len,
+         acc,
+         count,
+         {_, exc, utf8, _} = ctx
+       ) do
+    {key, val, next_rest, next_pos} = scan_pair(rest, orig, start, len + 1, false, exc, utf8)
+    finish_maybe_nested_pair(next_rest, orig, next_pos, key, val, acc, count, ctx)
+  end
+
+  defp decode_flat_key(<<_, rest::binary>>, orig, start, len, acc, count, {_, exc, utf8, _} = ctx) do
+    {key, val, next_rest, next_pos} = scan_pair(rest, orig, start, len + 1, true, exc, utf8)
+    finish_maybe_nested_pair(next_rest, orig, next_pos, key, val, acc, count, ctx)
+  end
+
+  defp decode_flat_key(<<>>, _orig, _start, 0, acc, _count, {_, _, _, init}) do
+    finalize_flat(acc, init)
+  end
+
+  defp decode_flat_key(<<>>, orig, start, len, acc, count, {max, _, _, init}) do
+    count = count + 1
+    check_params!(count, max)
+    key = binary_part(orig, start, len)
+    finalize_flat([{key, ""} | acc], init)
+  end
+
+  # Clean ASCII value scan in flat mode.
+  defp decode_flat_val(
+         <<?&, rest::binary>>,
+         orig,
+         start,
+         len,
+         key,
+         acc,
+         count,
+         {max, _, _, _} = ctx
+       ) do
+    count = count + 1
+    check_params!(count, max)
+    val = binary_part(orig, start, len)
+    decode_flat_key(rest, orig, start + len + 1, 0, [{key, val} | acc], count, ctx)
+  end
+
+  defp decode_flat_val(<<b, rest::binary>>, orig, start, len, key, acc, count, ctx)
+       when b <= 127 and b != ?% and b != ?+ do
+    decode_flat_val(rest, orig, start, len + 1, key, acc, count, ctx)
+  end
+
+  defp decode_flat_val(
+         <<_, rest::binary>>,
+         orig,
+         start,
+         len,
+         key,
+         acc,
+         count,
+         {max, exc, utf8, init} = ctx
+       ) do
+    {val, next_rest, next_pos} = scan_value(rest, orig, start, len + 1, true, exc, utf8)
+    count = count + 1
+    check_params!(count, max)
+    acc = [{key, val} | acc]
+
+    case next_rest do
+      <<>> -> finalize_flat(acc, init)
+      _ -> decode_flat_key(next_rest, orig, next_pos, 0, acc, count, ctx)
     end
   end
 
-  defp decode_www_pair("", acc, _invalid_exception, _validate_utf8) do
-    acc
+  defp decode_flat_val(<<>>, orig, start, len, key, acc, count, {max, _, _, init}) do
+    count = count + 1
+    check_params!(count, max)
+    val = binary_part(orig, start, len)
+    finalize_flat([{key, val} | acc], init)
   end
 
-  defp decode_www_pair(binary, acc, invalid_exception, validate_utf8) do
-    current =
-      case :binary.split(binary, "=") do
-        [key, value] ->
-          {decode_www_form(key, invalid_exception, validate_utf8),
-           decode_www_form(value, invalid_exception, validate_utf8)}
+  defp finish_maybe_nested_pair(
+         rest,
+         orig,
+         pos,
+         key,
+         val,
+         acc,
+         count,
+         {max, exc, utf8, init} = ctx
+       ) do
+    if nested_key?(key) do
+      decoder = decode_each({key, val}, {%{root: acc}, count, max})
+      decoder = decode_nested_loop(rest, orig, pos, decoder, exc, utf8)
+      decode_done(decoder, init)
+    else
+      count = count + 1
+      check_params!(count, max)
+      acc = [{key, val} | acc]
 
-        [key] ->
-          {decode_www_form(key, invalid_exception, validate_utf8), ""}
+      case rest do
+        <<>> -> finalize_flat(acc, init)
+        _ -> decode_flat_key(rest, orig, pos, 0, acc, count, ctx)
       end
-
-    decode_each(current, acc)
+    end
   end
+
+  defp nested_key?(""), do: false
+  defp nested_key?(key), do: :binary.last(key) == ?] and find_open_bracket(key, 0) > 0
+
+  # Once a nested key is seen, continue single-pass scanning into the full decoder.
+  defp decode_nested_loop(<<>>, _orig, _pos, decoder, _exc, _utf8), do: decoder
+
+  defp decode_nested_loop(<<?&, rest::binary>>, orig, pos, decoder, exc, utf8) do
+    decode_nested_loop(rest, orig, pos + 1, decoder, exc, utf8)
+  end
+
+  defp decode_nested_loop(rest, orig, pos, decoder, exc, utf8) do
+    {key, val, next_rest, next_pos} = scan_pair(rest, orig, pos, 0, false, exc, utf8)
+    decoder = decode_each({key, val}, decoder)
+    decode_nested_loop(next_rest, orig, next_pos, decoder, exc, utf8)
+  end
+
+  defp scan_pair(<<?=, rest::binary>>, orig, start, len, dirty?, exc, utf8) do
+    raw_key = binary_part(orig, start, len)
+    key = if dirty?, do: decode_www_form(raw_key, exc, utf8), else: raw_key
+    {val, next_rest, next_pos} = scan_value(rest, orig, start + len + 1, 0, false, exc, utf8)
+    {key, val, next_rest, next_pos}
+  end
+
+  defp scan_pair(<<?&, rest::binary>>, orig, start, len, dirty?, exc, utf8) do
+    raw_key = binary_part(orig, start, len)
+    key = if dirty?, do: decode_www_form(raw_key, exc, utf8), else: raw_key
+    {key, "", rest, start + len + 1}
+  end
+
+  defp scan_pair(<<b, rest::binary>>, orig, start, len, dirty?, exc, utf8)
+       when b <= 127 and b != ?% and b != ?+ do
+    scan_pair(rest, orig, start, len + 1, dirty?, exc, utf8)
+  end
+
+  defp scan_pair(<<_, rest::binary>>, orig, start, len, _dirty?, exc, utf8) do
+    scan_pair(rest, orig, start, len + 1, true, exc, utf8)
+  end
+
+  defp scan_pair(<<>>, orig, start, len, dirty?, exc, utf8) do
+    raw_key = binary_part(orig, start, len)
+    key = if dirty?, do: decode_www_form(raw_key, exc, utf8), else: raw_key
+    {key, "", <<>>, start + len}
+  end
+
+  defp scan_value(<<?&, rest::binary>>, orig, start, len, dirty?, exc, utf8) do
+    raw = binary_part(orig, start, len)
+    val = if dirty?, do: decode_www_form(raw, exc, utf8), else: raw
+    {val, rest, start + len + 1}
+  end
+
+  defp scan_value(<<b, rest::binary>>, orig, start, len, dirty?, exc, utf8)
+       when b <= 127 and b != ?% and b != ?+ do
+    scan_value(rest, orig, start, len + 1, dirty?, exc, utf8)
+  end
+
+  defp scan_value(<<_, rest::binary>>, orig, start, len, _dirty?, exc, utf8) do
+    scan_value(rest, orig, start, len + 1, true, exc, utf8)
+  end
+
+  defp scan_value(<<>>, orig, start, len, dirty?, exc, utf8) do
+    raw = binary_part(orig, start, len)
+    val = if dirty?, do: decode_www_form(raw, exc, utf8), else: raw
+    {val, <<>>, start + len}
+  end
+
+  defp finalize_flat(acc, initial) when initial === [] or initial === %{},
+    do: acc |> Enum.reverse() |> Map.new()
+
+  defp finalize_flat(acc, initial),
+    do: acc |> Enum.reverse(Enum.to_list(initial)) |> Map.new()
 
   defp decode_www_form(value, invalid_exception, validate_utf8) do
     binary = URI.decode_www_form(value)
@@ -252,17 +426,15 @@ defmodule Plug.Conn.Query do
   """
   @spec decode_init(keyword()) :: decoder()
   def decode_init(opts \\ []) do
-    max_params =
-      case Keyword.get(opts, :max_params, @max_params) do
-        max when (is_integer(max) and max >= 0) or max == :infinity ->
-          max
-
-        other ->
-          raise ArgumentError,
-                ":max_params must be a non-negative integer or :infinity, got: #{inspect(other)}"
-      end
-
+    max_params = validate_max_params!(Keyword.get(opts, :max_params, @max_params))
     {%{root: []}, 0, max_params}
+  end
+
+  defp validate_max_params!(max) when (is_integer(max) and max >= 0) or max == :infinity, do: max
+
+  defp validate_max_params!(other) do
+    raise ArgumentError,
+          ":max_params must be a non-negative integer or :infinity, got: #{inspect(other)}"
   end
 
   @doc """
@@ -287,11 +459,7 @@ defmodule Plug.Conn.Query do
   @spec decode_each({binary(), term()} | {binary() | nil, term(), term()}, decoder()) :: decoder()
   def decode_each(pair, decoder)
 
-  def decode_each({"", value}, {map, count, max}) do
-    insert_keys([{:root, ""}], value, map, count, max)
-  end
-
-  def decode_each({key, value}, {map, count, max}) do
+  def decode_each({key, value}, {%{root: root} = map, count, max}) do
     # Examples:
     #
     #     users
@@ -303,22 +471,28 @@ defmodule Plug.Conn.Query do
     #     users[foo][bar]
     #     #=> [{"users[foo]", "bar"}, {"users", "foo"}, {:root, "users"}]
     #
-    keys =
-      with ?] <- :binary.last(key),
-           {pos, 1} when pos > 0 <- :binary.match(key, "[") do
-        value = binary_part(key, 0, pos)
-        pos = pos + 1
-        rest = binary_part(key, pos, byte_size(key) - pos)
-        split_keys(rest, key, pos, pos, value, [{:root, value}], 1)
-      else
-        _ -> [{:root, key}]
-      end
-
-    insert_keys(keys, value, map, count, max)
+    with true <- key != "",
+         ?] <- :binary.last(key),
+         pos when pos > 0 <- find_open_bracket(key, 0) do
+      root_key = binary_part(key, 0, pos)
+      next_pos = pos + 1
+      rest = binary_part(key, next_pos, byte_size(key) - next_pos)
+      keys = split_keys(rest, key, next_pos, next_pos, root_key, [{:root, root_key}], 1)
+      insert_keys(keys, value, map, count, max)
+    else
+      _ ->
+        count = count + 1
+        check_params!(count, max)
+        {%{map | root: [{key, value} | root]}, count, max}
+    end
   end
 
   def decode_each({nil, _headers, _value}, decoder), do: decoder
   def decode_each({key, _headers, value}, decoder), do: decode_each({key, value}, decoder)
+
+  defp find_open_bracket(<<?[, _::binary>>, pos), do: pos
+  defp find_open_bracket(<<_, rest::binary>>, pos), do: find_open_bracket(rest, pos + 1)
+  defp find_open_bracket(<<>>, _pos), do: -1
 
   defp split_keys(<<?], ?[, rest::binary>>, binary, current_pos, start_pos, level, acc, count) do
     count = count + 1
@@ -400,7 +574,8 @@ defmodule Plug.Conn.Query do
   """
   @spec decode_done(decoder(), Enumerable.t()) :: %{optional(String.t()) => term()}
   def decode_done({%{root: root} = map, _count, _max}, initial \\ []) do
-    finalize_map(root, Enum.to_list(initial), map)
+    initial = if initial === [] or initial === %{}, do: [], else: Enum.to_list(initial)
+    finalize_map(root, initial, map)
   end
 
   defp finalize_pointer(key, map) do

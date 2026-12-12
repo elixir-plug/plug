@@ -173,6 +173,73 @@ defmodule Plug.Conn.QueryTest do
         end
       end
     end
+
+    test "transitions cleanly between flat and nested keys" do
+      assert decode("a=1&user[name]=jane&b=2") == %{
+               "a" => "1",
+               "user" => %{"name" => "jane"},
+               "b" => "2"
+             }
+
+      assert decode("a=1&user[name]=jane&a=2") == %{
+               "a" => "2",
+               "user" => %{"name" => "jane"}
+             }
+
+      assert decode("a[b]=2&a=1") == %{"a" => "1"}
+      assert decode("user[name]") == %{"user" => %{"name" => ""}}
+      assert decode("a=1&user[name]&b=2") == %{"a" => "1", "user" => %{"name" => ""}, "b" => "2"}
+
+      assert decode("a=1&b[c]=2", %{}, max_params: 3) == %{"a" => "1", "b" => %{"c" => "2"}}
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        decode("a=1&b[c]=2", %{}, max_params: 2)
+      end
+
+      assert_raise Plug.Conn.InvalidQueryError, fn ->
+        decode("a&b", %{}, max_params: 1)
+      end
+    end
+
+    test "handles encoded and malformed brackets" do
+      assert decode("user%5Bname%5D=jane&b=2") == %{"user" => %{"name" => "jane"}, "b" => "2"}
+      assert decode("a[b=1&c=2") == %{"a[b" => "1", "c" => "2"}
+      assert decode("a[b") == %{"a[b" => ""}
+      assert decode("[a]=1&b=2") == %{"[a]" => "1", "b" => "2"}
+      assert decode("%5Ba%5D=1&b=2") == %{"[a]" => "1", "b" => "2"}
+      assert decode("a=b=c&d=e+f&g=1%202&") == %{"a" => "b=c", "d" => "e f", "g" => "1 2"}
+    end
+
+    test "validates raw non-ASCII UTF-8 in flat keys and values" do
+      assert decode("clé=café&plain=ok") == %{"clé" => "café", "plain" => "ok"}
+
+      assert_raise Plug.Conn.InvalidQueryError, ~r/invalid UTF-8/, fn ->
+        decode(<<"k", 255, "=v">>)
+      end
+
+      assert_raise Plug.Conn.InvalidQueryError, ~r/invalid UTF-8/, fn ->
+        decode(<<"k=v", 255>>)
+      end
+
+      assert decode(<<"k", 255, "=v", 255>>, %{}, validate_utf8: false) ==
+               %{<<"k", 255>> => <<"v", 255>>}
+    end
+
+    test "preserves initial accumulator precedence" do
+      assert decode("", %{"a" => "1"}, []) == %{"a" => "1"}
+      assert decode("", [a: "1"], []) == %{a: "1"}
+
+      assert decode("a=1&a=2", %{"a" => "init", "b" => "init"}, []) == %{
+               "a" => "init",
+               "b" => "init"
+             }
+
+      assert decode("a=1&user[name]=jane", %{"a" => "init", "b" => "init"}, []) == %{
+               "a" => "init",
+               "b" => "init",
+               "user" => %{"name" => "jane"}
+             }
+    end
   end
 
   describe "encode" do
