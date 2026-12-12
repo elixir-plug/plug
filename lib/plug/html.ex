@@ -17,7 +17,10 @@ defmodule Plug.HTML do
   """
   @spec html_escape(String.t()) :: String.t()
   def html_escape(data) when is_binary(data) do
-    IO.iodata_to_binary(to_iodata(data, 0, data, []))
+    case html_escape_to_iodata(data) do
+      binary when is_binary(binary) -> binary
+      iodata -> IO.iodata_to_binary(iodata)
+    end
   end
 
   @doc ~S"""
@@ -34,8 +37,28 @@ defmodule Plug.HTML do
 
   """
   @spec html_escape_to_iodata(String.t()) :: iodata
+  def html_escape_to_iodata("") do
+    []
+  end
+
   def html_escape_to_iodata(data) when is_binary(data) do
-    to_iodata(data, 0, data, [])
+    case :persistent_term.get(__MODULE__, nil) do
+      nil ->
+        to_iodata(data, 0, data, [])
+
+      pattern ->
+        case :binary.match(data, pattern) do
+          :nomatch ->
+            data
+
+          {0, 1} ->
+            to_iodata(data, 0, data, [])
+
+          {pos, 1} ->
+            rest = binary_part(data, pos, byte_size(data) - pos)
+            to_iodata(rest, 0, data, [], pos)
+        end
+    end
   end
 
   escapes = [
