@@ -15,8 +15,8 @@
 -module(plug_multipart).
 
 %% Parsing.
--export([parse_headers/3]).
--export([parse_body/2]).
+-export([parse_headers/3, parse_headers/4]).
+-export([parse_body/2, parse_body/3]).
 
 %% Building.
 -export([boundary/0]).
@@ -150,41 +150,45 @@ end).
   -> more | {more, binary()}
   | {ok, headers(), binary()}
   | {done, binary()} | {error, too_large}.
+parse_headers(Stream, Boundary, MaxHeaders) ->
+  parse_headers(Stream, Boundary, MaxHeaders, undefined).
+
+-spec parse_headers(binary(), binary(), non_neg_integer() | infinity, binary:cp() | undefined)
+  -> more | {more, binary()}
+  | {ok, headers(), binary()}
+  | {done, binary()} | {error, too_large}.
 %% If the stream starts with the boundary we can make a few assumptions
 %% and quickly figure out if we got the complete list of headers.
-parse_headers(<< "--", Stream/bits >>, Boundary, MaxHeaders) ->
+parse_headers(<< "--", Stream/bits >>, Boundary, MaxHeaders, DelimPat) ->
   BoundarySize = byte_size(Boundary),
   case Stream of
     %% Last boundary. Return the epilogue.
     << Boundary:BoundarySize/binary, "--", Stream2/bits >> ->
       {done, Stream2};
     << Boundary:BoundarySize/binary, Stream2/bits >> ->
-      %% We have all the headers only if there is a \r\n\r\n
-      %% somewhere in the data after the boundary.
-      case binary:match(Stream2, <<"\r\n\r\n">>) of
-        nomatch ->
-          more;
-        _ ->
-          before_parse_headers(Stream2, MaxHeaders)
-      end;
+      before_parse_headers(Stream2, MaxHeaders);
     %% If there isn't enough to represent Boundary \r\n\r\n
     %% then we definitely don't have all the headers.
-    _ when byte_size(Stream) < byte_size(Boundary) + 4 ->
+    _ when byte_size(Stream) < BoundarySize + 4 ->
       more;
     %% Otherwise we have preamble data to skip.
     %% We still got rid of the first two misleading bytes.
     _ ->
-      skip_preamble(Stream, Boundary, MaxHeaders)
+      skip_preamble(Stream, Boundary, MaxHeaders, DelimPat)
   end;
 %% Otherwise we have preamble data to skip.
-parse_headers(Stream, Boundary, MaxHeaders) ->
-  skip_preamble(Stream, Boundary, MaxHeaders).
+parse_headers(Stream, Boundary, MaxHeaders, DelimPat) ->
+  skip_preamble(Stream, Boundary, MaxHeaders, DelimPat).
 
 %% We need to find the boundary and a \r\n\r\n after that.
 %% Since the boundary isn't at the start, it must be right
 %% after a \r\n too.
-skip_preamble(Stream, Boundary, MaxHeaders) ->
-  case binary:match(Stream, <<"\r\n--", Boundary/bits >>) of
+skip_preamble(Stream, Boundary, MaxHeaders, DelimPat) ->
+  Pat = case DelimPat of
+    undefined -> <<"\r\n--", Boundary/bits>>;
+    _ -> DelimPat
+  end,
+  case binary:match(Stream, Pat) of
     %% No boundary, need more data.
     nomatch ->
       %% We can safely skip the size of the stream minus the
@@ -205,13 +209,13 @@ skip_preamble(Stream, Boundary, MaxHeaders) ->
         << "--", Stream3/bits >> ->
           {done, Stream3};
         _ ->
-          case binary:match(Stream2, <<"\r\n\r\n">>) of
-            %% We don't have the full headers. Keep the boundary
-            %% so it is found again once more data arrives.
-            nomatch ->
+          case before_parse_headers(Stream2, MaxHeaders) of
+            more ->
+              %% We don't have the full headers. Keep the boundary
+              %% so it is found again once more data arrives.
               {more, binary:part(Stream, Start, byte_size(Stream) - Start)};
-            _ ->
-              before_parse_headers(Stream2, MaxHeaders)
+            Result ->
+              Result
           end
       end
   end.
@@ -221,9 +225,24 @@ before_parse_headers(<< "\r\n\r\n", Stream/bits >>, _) ->
   {ok, [], Stream};
 before_parse_headers(<< "\r\n", Stream/bits >>, MaxHeaders) ->
   %% There is a line break right after the boundary, skip it.
-  case parse_hd_name(Stream, {[], MaxHeaders}, <<>>) of
+  case parse_hd_name_lc(Stream, Stream, 0, 0, {[], MaxHeaders}) of
     {ok, Headers, Rest} -> check_dropped(Headers, Rest, byte_size(Stream));
-    Error -> Error
+    more -> more;
+    {error, too_large} ->
+      case binary:match(Stream, <<"\r\n\r\n">>) of
+        nomatch -> more;
+        _ -> {error, too_large}
+      end;
+    {invalid, Reason} ->
+      case binary:match(Stream, <<"\r\n\r\n">>) of
+        nomatch -> more;
+        _ -> error(Reason)
+      end
+  end;
+before_parse_headers(Stream, _) ->
+  case binary:match(Stream, <<"\r\n\r\n">>) of
+    nomatch -> more;
+    _ -> error({function_clause, Stream})
   end.
 
 %% Whitespace, line folding, and headers without a name are discarded
@@ -232,9 +251,7 @@ before_parse_headers(<< "\r\n", Stream/bits >>, MaxHeaders) ->
 %% they keep, plus a few bytes per line for a short folded value, so
 %% the bytes consumed are about twice the bytes kept at most.
 check_dropped(Headers, Rest, Size) ->
-  {Kept, Lines} = lists:foldl(fun({Name, Value}, {Acc, N}) ->
-    {Acc + byte_size(Name) + byte_size(Value), N + 1}
-  end, {0, 0}, Headers),
+  {Kept, Lines} = headers_kept_and_lines(Headers, 0, 0),
   %% Each header line has a colon and a line break, followed by
   %% the line break which ends the headers.
   Dropped = Size - byte_size(Rest) - Kept - 3 * Lines - 2,
@@ -243,47 +260,126 @@ check_dropped(Headers, Rest, Size) ->
     false -> {ok, Headers, Rest}
   end.
 
-parse_hd_name(_, {_, 0}, _) ->
+headers_kept_and_lines([{Name, Value} | Tail], Kept, Lines) ->
+  headers_kept_and_lines(Tail, Kept + byte_size(Name) + byte_size(Value), Lines + 1);
+headers_kept_and_lines([], Kept, Lines) ->
+  {Kept, Lines}.
+
+%% Fast zero-copy lowercase header name scanner; falls back to copying on uppercase A-Z.
+parse_hd_name_lc(_, _, _, _, {_, 0}) ->
   {error, too_large};
-parse_hd_name(<< C, _/bits >>, _, _) when C =:= $\r; C =:= $\n ->
-  error(invalid_header_name);
-parse_hd_name(<< C, Rest/bits >>, H, SoFar) ->
-  case C of
-    $: -> parse_hd_before_value(Rest, H, SoFar);
-    $\s -> parse_hd_name_ws(Rest, H, SoFar);
-    $\t -> parse_hd_name_ws(Rest, H, SoFar);
-    _ -> ?LOWER(parse_hd_name, Rest, H, SoFar)
-  end.
+parse_hd_name_lc(<< "Content-Disposition:", Rest/bits >>, Orig, Start, 0, H) ->
+  parse_hd_before_value(Rest, Orig, Start + 20, H, <<"content-disposition">>);
+parse_hd_name_lc(<< "content-disposition:", Rest/bits >>, Orig, Start, 0, H) ->
+  parse_hd_before_value(Rest, Orig, Start + 20, H, <<"content-disposition">>);
+parse_hd_name_lc(<< "Content-Type:", Rest/bits >>, Orig, Start, 0, H) ->
+  parse_hd_before_value(Rest, Orig, Start + 13, H, <<"content-type">>);
+parse_hd_name_lc(<< "content-type:", Rest/bits >>, Orig, Start, 0, H) ->
+  parse_hd_before_value(Rest, Orig, Start + 13, H, <<"content-type">>);
+parse_hd_name_lc(<< "Content-Transfer-Encoding:", Rest/bits >>, Orig, Start, 0, H) ->
+  parse_hd_before_value(Rest, Orig, Start + 26, H, <<"content-transfer-encoding">>);
+parse_hd_name_lc(<< "content-transfer-encoding:", Rest/bits >>, Orig, Start, 0, H) ->
+  parse_hd_before_value(Rest, Orig, Start + 26, H, <<"content-transfer-encoding">>);
+parse_hd_name_lc(<<>>, _, _, _, _) ->
+  more;
+parse_hd_name_lc(<< $:, Rest/bits >>, Orig, Start, Len, H) ->
+  parse_hd_before_value(Rest, Orig, Start + Len + 1, H, binary:part(Orig, Start, Len));
+parse_hd_name_lc(<< C, Rest/bits >>, Orig, Start, Len, H) when C =:= $\s; C =:= $\t ->
+  parse_hd_name_ws(Rest, Orig, Start + Len + 1, H, binary:part(Orig, Start, Len));
+parse_hd_name_lc(<< C, _/bits >>, _, _, _, _) when C =:= $\r; C =:= $\n ->
+  {invalid, invalid_header_name};
+parse_hd_name_lc(<< C, Rest/bits >>, Orig, Start, Len, H) when C >= $A, C =< $Z ->
+  Prefix = binary:part(Orig, Start, Len),
+  parse_hd_name_up(Rest, Orig, Start + Len + 1, H, << Prefix/binary, (C + 32) >>);
+parse_hd_name_lc(<< _, Rest/bits >>, Orig, Start, Len, H) ->
+  parse_hd_name_lc(Rest, Orig, Start, Len + 1, H).
 
-parse_hd_name_ws(<< C, Rest/bits >>, H, Name) ->
-  case C of
-    $\s -> parse_hd_name_ws(Rest, H, Name);
-    $\t -> parse_hd_name_ws(Rest, H, Name);
-    $: -> parse_hd_before_value(Rest, H, Name)
-  end.
+parse_hd_name_up(<<>>, _, _, _, _) ->
+  more;
+parse_hd_name_up(<< $:, Rest/bits >>, Orig, Pos, H, SoFar) ->
+  parse_hd_before_value(Rest, Orig, Pos + 1, H, SoFar);
+parse_hd_name_up(<< C, Rest/bits >>, Orig, Pos, H, SoFar) when C =:= $\s; C =:= $\t ->
+  parse_hd_name_ws(Rest, Orig, Pos + 1, H, SoFar);
+parse_hd_name_up(<< C, _/bits >>, _, _, _, _) when C =:= $\r; C =:= $\n ->
+  {invalid, invalid_header_name};
+parse_hd_name_up(<< C, Rest/bits >>, Orig, Pos, H, SoFar) when C >= $A, C =< $Z ->
+  parse_hd_name_up(Rest, Orig, Pos + 1, H, << SoFar/binary, (C + 32) >>);
+parse_hd_name_up(<< C, Rest/bits >>, Orig, Pos, H, SoFar) ->
+  parse_hd_name_up(Rest, Orig, Pos + 1, H, << SoFar/binary, C >>).
 
-parse_hd_before_value(<< $\s, Rest/bits >>, H, N) ->
-  parse_hd_before_value(Rest, H, N);
-parse_hd_before_value(<< $\t, Rest/bits >>, H, N) ->
-  parse_hd_before_value(Rest, H, N);
-parse_hd_before_value(Buffer, H, N) ->
-  parse_hd_value(Buffer, H, N, <<>>).
+parse_hd_name_ws(<<>>, _, _, _, _) ->
+  more;
+parse_hd_name_ws(<< C, Rest/bits >>, Orig, Pos, H, Name) when C =:= $\s; C =:= $\t ->
+  parse_hd_name_ws(Rest, Orig, Pos + 1, H, Name);
+parse_hd_name_ws(<< $:, Rest/bits >>, Orig, Pos, H, Name) ->
+  parse_hd_before_value(Rest, Orig, Pos + 1, H, Name);
+parse_hd_name_ws(_, _, _, _, _) ->
+  {invalid, invalid_header_name}.
 
-parse_hd_value(<< $\r, Rest/bits >>, {Headers, Remaining}, Name, SoFar) ->
+parse_hd_before_value(<< $\s, Rest/bits >>, Orig, Pos, H, N) ->
+  parse_hd_before_value(Rest, Orig, Pos + 1, H, N);
+parse_hd_before_value(<< $\t, Rest/bits >>, Orig, Pos, H, N) ->
+  parse_hd_before_value(Rest, Orig, Pos + 1, H, N);
+parse_hd_before_value(Buffer, Orig, Pos, H, N) ->
+  parse_hd_value_fast(Buffer, Orig, Pos, 0, H, N).
+
+%% Fast zero-copy header value scanner; falls back to copying only on line folding.
+parse_hd_value_fast(<< W:56, Rest/bits >>, Orig, Start, Len, H, N)
+    when ((W bor (W - 16#10101010101010)) band 16#80808080808080) =:= 0 ->
+  parse_hd_value_fast(Rest, Orig, Start, Len + 7, H, N);
+parse_hd_value_fast(<<>>, _, _, _, _, _) ->
+  more;
+parse_hd_value_fast(<< $\r, Rest/bits >>, Orig, Start, Len, {Headers, Remaining}, Name) ->
+  case Rest of
+    << "\n\r\n", Rest2/bits >> ->
+      {ok, add_header(Name, binary:part(Orig, Start, Len), Headers), Rest2};
+    << $\n, C, Rest2/bits >> when C =:= $\s; C =:= $\t ->
+      SoFar = binary:part(Orig, Start, Len),
+      parse_hd_value_folded(Rest2, Orig, Start + Len + 3, {Headers, Remaining}, Name, SoFar);
+    << $\n, Rest2/bits >> when Rest2 =/= <<>> ->
+      case Rest2 of
+        << $\r >> -> more;
+        _ ->
+          Val = binary:part(Orig, Start, Len),
+          parse_hd_name_lc(Rest2, Orig, Start + Len + 2, 0, {add_header(Name, Val, Headers), next_header(Remaining)})
+      end;
+    << $\n >> ->
+      more;
+    <<>> ->
+      more;
+    _ ->
+      {invalid, invalid_header_value}
+  end;
+parse_hd_value_fast(<< $\n, _/bits >>, _, _, _, _, _) ->
+  {invalid, invalid_header_value};
+parse_hd_value_fast(<< _, Rest/bits >>, Orig, Start, Len, H, N) ->
+  parse_hd_value_fast(Rest, Orig, Start, Len + 1, H, N).
+
+parse_hd_value_folded(<<>>, _, _, _, _, _) ->
+  more;
+parse_hd_value_folded(<< $\r, Rest/bits >>, Orig, Pos, {Headers, Remaining}, Name, SoFar) ->
   case Rest of
     << "\n\r\n", Rest2/bits >> ->
       {ok, add_header(Name, SoFar, Headers), Rest2};
     << $\n, C, Rest2/bits >> when C =:= $\s; C =:= $\t ->
-      parse_hd_value(Rest2, {Headers, Remaining}, Name, SoFar);
-    << $\n, Rest2/bits >> ->
-      parse_hd_name(Rest2, {add_header(Name, SoFar, Headers), next_header(Remaining)}, <<>>);
+      parse_hd_value_folded(Rest2, Orig, Pos + 3, {Headers, Remaining}, Name, SoFar);
+    << $\n, Rest2/bits >> when Rest2 =/= <<>> ->
+      case Rest2 of
+        << $\r >> -> more;
+        _ ->
+          parse_hd_name_lc(Rest2, Orig, Pos + 2, 0, {add_header(Name, SoFar, Headers), next_header(Remaining)})
+      end;
+    << $\n >> ->
+      more;
+    <<>> ->
+      more;
     _ ->
-      error(invalid_header_value)
+      {invalid, invalid_header_value}
   end;
-parse_hd_value(<< $\n, _/bits >>, _, _, _) ->
-  error(invalid_header_value);
-parse_hd_value(<< C, Rest/bits >>, H, N, SoFar) ->
-  parse_hd_value(Rest, H, N, << SoFar/binary, C >>).
+parse_hd_value_folded(<< $\n, _/bits >>, _, _, _, _, _) ->
+  {invalid, invalid_header_value};
+parse_hd_value_folded(<< C, Rest/bits >>, Orig, Pos, H, N, SoFar) ->
+  parse_hd_value_folded(Rest, Orig, Pos + 1, H, N, << SoFar/binary, C >>).
 
 next_header(infinity) -> infinity;
 next_header(Remaining) -> Remaining - 1.
@@ -299,12 +395,22 @@ add_header(Name, Value, Headers) -> [{Name, Value}|Headers].
   -> {ok, binary()} | {ok, binary(), binary()}
   | done | {done, binary()} | {done, binary(), binary()}.
 parse_body(Stream, Boundary) ->
+  parse_body(Stream, Boundary, undefined).
+
+-spec parse_body(binary(), binary(), binary:cp() | undefined)
+  -> {ok, binary()} | {ok, binary(), binary()}
+  | done | {done, binary()} | {done, binary(), binary()}.
+parse_body(Stream, Boundary, DelimPat) ->
   BoundarySize = byte_size(Boundary),
   case Stream of
     << "--", Boundary:BoundarySize/binary, _/bits >> ->
       done;
     _ ->
-      case binary:match(Stream, << "\r\n--", Boundary/bits >>) of
+      Pat = case DelimPat of
+        undefined -> << "\r\n--", Boundary/bits >>;
+        _ -> DelimPat
+      end,
+      case binary:match(Stream, Pat) of
         %% No boundary, check for a possible partial at the end.
         %% Return more or less of the body depending on the result.
         nomatch ->

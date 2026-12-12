@@ -139,7 +139,20 @@ defmodule Plug.Parsers.MULTIPART do
 
     m2p = opts[:multipart_to_params] || Plug.Conn.Query
     m2p = if is_tuple(m2p), do: DeprecatedToParams.init(opts), else: m2p
-    {m2p, {file_limit, limit}, opts}
+    validate_utf8 = Keyword.get(opts, :validate_utf8, true)
+    max_parts = Keyword.get(opts, :max_params, @max_params)
+
+    max_headers =
+      case Keyword.get(opts, :max_headers, 10) do
+        max when (is_integer(max) and max >= 0) or max == :infinity ->
+          max
+
+        other ->
+          raise ArgumentError,
+                ":max_headers must be a non-negative integer or :infinity, got: #{inspect(other)}"
+      end
+
+    {m2p, {file_limit, limit}, read_length, validate_utf8, max_parts, max_headers, opts}
   end
 
   @impl true
@@ -172,22 +185,48 @@ defmodule Plug.Parsers.MULTIPART do
   ## Multipart
 
   defp parse_multipart(conn, {m2p, limits, opts}) do
+    read_length = Keyword.fetch!(opts, :length)
+    validate_utf8 = Keyword.get(opts, :validate_utf8, true)
+    max_parts = Keyword.get(opts, :max_params, @max_params)
+    max_headers = Keyword.get(opts, :max_headers, 10)
+    parse_multipart(conn, {m2p, limits, read_length, validate_utf8, max_parts, max_headers, opts})
+  end
+
+  defp parse_multipart(
+         %Plug.Conn{} = conn,
+         {m2p, limits, read_length, validate_utf8, max_parts, max_headers, opts}
+       ) do
     {decoder, init_opts} = if is_tuple(m2p), do: m2p, else: {m2p, opts}
     acc = decoder.decode_init(init_opts)
-    read_result = read_part_headers(conn, limits, opts)
-    max_parts = Keyword.get(opts, :max_params, @max_params)
 
-    case parse_multipart(read_result, limits, max_parts, {decoder, opts}, acc) do
-      {:ok, limits, acc, conn} ->
-        if within_limits?(limits) do
-          finish_multipart(decoder, acc, conn)
-        else
-          {:error, :too_large, conn}
+    case Plug.Conn.__init_multipart_cursor__(conn) do
+      :done ->
+        finish_multipart(decoder, acc, conn)
+
+      cursor ->
+        state = {decoder, read_length, validate_utf8, max_parts, max_headers, opts}
+        read_result = read_part_headers(cursor, limits, read_length, max_headers, opts)
+
+        case parse_multipart_loop(read_result, limits, max_parts, state, acc) do
+          {:ok, limits, acc, cursor} ->
+            conn = Plug.Conn.__commit_multipart_cursor__(conn, cursor)
+
+            if within_limits?(limits) do
+              finish_multipart(decoder, acc, conn)
+            else
+              {:error, :too_large, conn}
+            end
+
+          {:error, :too_large, cursor} ->
+            {:error, :too_large, Plug.Conn.__commit_multipart_cursor__(conn, cursor)}
         end
-
-      {:error, :too_large, conn} ->
-        {:error, :too_large, conn}
     end
+  end
+
+  defp read_part_headers(cursor, {_file_limit, limit}, read_length, max_headers, opts) do
+    length = min(limit, read_length)
+    header_opts = if length < read_length, do: [{:length, length} | opts], else: opts
+    Plug.Conn.__read_part_headers__(cursor, length, max_headers, header_opts)
   end
 
   defp finish_multipart(DeprecatedToParams, acc, conn),
@@ -197,44 +236,53 @@ defmodule Plug.Parsers.MULTIPART do
 
   defp within_limits?({file_limit, limit}), do: file_limit >= 0 and limit >= 0
 
-  defp parse_multipart(
-         {:ok, headers, conn},
+  defp parse_multipart_loop(
+         {:ok, headers, cursor},
          {file_limit, limit} = limits,
          parts_left,
-         {decoder, opts} = state,
+         {decoder, read_length, validate_utf8, max_parts, max_headers, opts} = state,
          acc
        )
        when file_limit >= 0 and limit >= 0 do
     # Count the part before reading it, so the parser stops
     # before it keeps the headers and body of too many parts.
-    parts_left = count_part!(parts_left, opts)
-    {conn, limits, acc} = parse_multipart_headers(headers, conn, limits, opts, decoder, acc)
+    parts_left = count_part!(parts_left, max_parts)
+
+    {cursor, limits, acc} =
+      parse_multipart_headers(
+        headers,
+        cursor,
+        limits,
+        read_length,
+        validate_utf8,
+        opts,
+        decoder,
+        acc
+      )
 
     if within_limits?(limits) do
-      read_result = read_part_headers(conn, limits, opts)
-      parse_multipart(read_result, limits, parts_left, state, acc)
+      read_result = read_part_headers(cursor, limits, read_length, max_headers, opts)
+      parse_multipart_loop(read_result, limits, parts_left, state, acc)
     else
-      {:ok, limits, acc, conn}
+      {:ok, limits, acc, cursor}
     end
   end
 
-  defp parse_multipart({:error, :too_large, conn}, _limits, _parts_left, _opts, _acc) do
-    {:error, :too_large, conn}
+  defp parse_multipart_loop({:error, :too_large, cursor}, _limits, _parts_left, _state, _acc) do
+    {:error, :too_large, cursor}
   end
 
-  defp parse_multipart({:ok, _headers, conn}, limits, _parts_left, _opts, acc) do
-    {:ok, limits, acc, conn}
+  defp parse_multipart_loop({:ok, _headers, cursor}, limits, _parts_left, _state, acc) do
+    {:ok, limits, acc, cursor}
   end
 
-  defp parse_multipart({:done, conn}, limits, _parts_left, _opts, acc) do
-    {:ok, limits, acc, conn}
+  defp parse_multipart_loop({:done, cursor}, limits, _parts_left, _state, acc) do
+    {:ok, limits, acc, cursor}
   end
 
-  defp count_part!(:infinity, _opts), do: :infinity
+  defp count_part!(:infinity, _max), do: :infinity
 
-  defp count_part!(0, opts) do
-    max = Keyword.get(opts, :max_params, @max_params)
-
+  defp count_part!(0, max) do
     message =
       "maximum number of multipart parts is #{max}, got a request with more parts. " <>
         "To accept more, increase the :max_params option"
@@ -242,27 +290,60 @@ defmodule Plug.Parsers.MULTIPART do
     raise Plug.Conn.InvalidQueryError, message: message
   end
 
-  defp count_part!(parts_left, _opts), do: parts_left - 1
+  defp count_part!(parts_left, _max), do: parts_left - 1
 
-  defp parse_multipart_headers(headers, conn, {file_limit, limit}, opts, decoder, acc) do
+  defp parse_multipart_headers(
+         headers,
+         cursor,
+         {file_limit, limit},
+         read_length,
+         validate_utf8,
+         opts,
+         decoder,
+         acc
+       ) do
     # Headers are kept in memory, so they count towards the length.
-    limit = limit - headers_size(headers)
+    limit = limit - headers_size(headers, 6 + 30)
 
     # Stop before reading the body if the headers exhausted the length.
     if limit < 0 do
-      {conn, {file_limit, limit}, acc}
+      {cursor, {file_limit, limit}, acc}
     else
-      parse_multipart_part(headers, conn, {file_limit, limit}, opts, decoder, acc)
+      parse_multipart_part(
+        headers,
+        cursor,
+        {file_limit, limit},
+        read_length,
+        validate_utf8,
+        opts,
+        decoder,
+        acc
+      )
     end
   end
 
-  defp parse_multipart_part(headers, conn, {file_limit, limit}, opts, decoder, acc) do
+  defp parse_multipart_part(
+         headers,
+         cursor,
+         {file_limit, limit},
+         read_length,
+         validate_utf8,
+         opts,
+         decoder,
+         acc
+       ) do
     case multipart_type(headers) do
       {:binary, name} ->
-        {:ok, limit, body, conn} =
-          parse_multipart_body(Plug.Conn.read_part_body(conn, opts), limit, opts, "")
+        {:ok, limit, body, cursor} =
+          parse_multipart_body(
+            Plug.Conn.__read_part_body__(cursor, read_length, opts),
+            limit,
+            read_length,
+            opts,
+            ""
+          )
 
-        case Keyword.get(opts, :validate_utf8, true) do
+        case validate_utf8 do
           true ->
             Plug.Conn.Utils.validate_utf8!(body, Plug.Parsers.BadEncodingError, "multipart body")
 
@@ -273,95 +354,139 @@ defmodule Plug.Parsers.MULTIPART do
             Plug.Conn.Utils.validate_utf8!(body, module, "multipart body")
         end
 
-        {conn, {file_limit, limit}, decoder.decode_each({name, headers, body}, acc)}
+        {cursor, {file_limit, limit}, decoder.decode_each({name, headers, body}, acc)}
 
       {:file, name, path, %Plug.Upload{} = uploaded} ->
         {:ok, file} = File.open(path, [:write, :binary, :delayed_write, :raw])
 
-        {:ok, file_limit, conn} =
-          parse_multipart_file(Plug.Conn.read_part_body(conn, opts), file_limit, opts, file)
+        {:ok, file_limit, cursor} =
+          parse_multipart_file(
+            Plug.Conn.__read_part_body__(cursor, read_length, opts),
+            file_limit,
+            read_length,
+            opts,
+            file
+          )
 
         :ok = File.close(file)
-        {conn, {file_limit, limit}, decoder.decode_each({name, headers, uploaded}, acc)}
+        {cursor, {file_limit, limit}, decoder.decode_each({name, headers, uploaded}, acc)}
 
       :skip ->
-        {:ok, file_limit, conn} =
-          parse_multipart_skip(Plug.Conn.read_part_body(conn, opts), file_limit, opts)
+        {:ok, file_limit, cursor} =
+          parse_multipart_skip(
+            Plug.Conn.__read_part_body__(cursor, read_length, opts),
+            file_limit,
+            read_length,
+            opts
+          )
 
-        {conn, {file_limit, limit}, acc}
+        {cursor, {file_limit, limit}, acc}
     end
   end
 
-  defp parse_multipart_body({:more, tail, conn}, limit, opts, body)
+  defp parse_multipart_body({:more, tail, cursor}, limit, read_length, opts, body)
        when limit >= byte_size(tail) do
-    read_result = Plug.Conn.read_part_body(conn, opts)
-    parse_multipart_body(read_result, limit - byte_size(tail), opts, body <> tail)
+    read_result = Plug.Conn.__read_part_body__(cursor, read_length, opts)
+    next_body = if body == "", do: tail, else: body <> tail
+    parse_multipart_body(read_result, limit - byte_size(tail), read_length, opts, next_body)
   end
 
-  defp parse_multipart_body({:more, tail, conn}, limit, _opts, body) do
-    {:ok, limit - byte_size(tail), body, conn}
+  defp parse_multipart_body({:more, tail, cursor}, limit, _read_length, _opts, body) do
+    {:ok, limit - byte_size(tail), body, cursor}
   end
 
-  defp parse_multipart_body({:ok, tail, conn}, limit, _opts, body)
+  defp parse_multipart_body({:ok, tail, cursor}, limit, _read_length, _opts, "")
        when limit >= byte_size(tail) do
-    {:ok, limit - byte_size(tail), body <> tail, conn}
+    {:ok, limit - byte_size(tail), tail, cursor}
   end
 
-  defp parse_multipart_body({:ok, tail, conn}, limit, _opts, body) do
-    {:ok, limit - byte_size(tail), body, conn}
-  end
-
-  defp parse_multipart_file({:more, tail, conn}, limit, opts, file)
+  defp parse_multipart_body({:ok, tail, cursor}, limit, _read_length, _opts, body)
        when limit >= byte_size(tail) do
-    IO.binwrite(file, tail)
-    read_result = Plug.Conn.read_part_body(conn, opts)
-    parse_multipart_file(read_result, limit - byte_size(tail), opts, file)
+    {:ok, limit - byte_size(tail), body <> tail, cursor}
   end
 
-  defp parse_multipart_file({:more, tail, conn}, limit, _opts, _file) do
-    {:ok, limit - byte_size(tail), conn}
+  defp parse_multipart_body({:ok, tail, cursor}, limit, _read_length, _opts, body) do
+    {:ok, limit - byte_size(tail), body, cursor}
   end
 
-  defp parse_multipart_file({:ok, tail, conn}, limit, _opts, file)
+  defp parse_multipart_file({:more, tail, cursor}, limit, read_length, opts, file)
        when limit >= byte_size(tail) do
     IO.binwrite(file, tail)
-    {:ok, limit - byte_size(tail), conn}
+    read_result = Plug.Conn.__read_part_body__(cursor, read_length, opts)
+    parse_multipart_file(read_result, limit - byte_size(tail), read_length, opts, file)
   end
 
-  defp parse_multipart_file({:ok, tail, conn}, limit, _opts, _file) do
-    {:ok, limit - byte_size(tail), conn}
+  defp parse_multipart_file({:more, tail, cursor}, limit, _read_length, _opts, _file) do
+    {:ok, limit - byte_size(tail), cursor}
   end
 
-  defp parse_multipart_skip({:more, tail, conn}, limit, opts)
+  defp parse_multipart_file({:ok, tail, cursor}, limit, _read_length, _opts, file)
        when limit >= byte_size(tail) do
-    read_result = Plug.Conn.read_part_body(conn, opts)
-    parse_multipart_skip(read_result, limit - byte_size(tail), opts)
+    IO.binwrite(file, tail)
+    {:ok, limit - byte_size(tail), cursor}
   end
 
-  defp parse_multipart_skip({:more, tail, conn}, limit, _opts) do
-    {:ok, limit - byte_size(tail), conn}
+  defp parse_multipart_file({:ok, tail, cursor}, limit, _read_length, _opts, _file) do
+    {:ok, limit - byte_size(tail), cursor}
   end
 
-  defp parse_multipart_skip({:ok, tail, conn}, limit, _opts)
+  defp parse_multipart_skip({:more, tail, cursor}, limit, read_length, opts)
        when limit >= byte_size(tail) do
-    {:ok, limit - byte_size(tail), conn}
+    read_result = Plug.Conn.__read_part_body__(cursor, read_length, opts)
+    parse_multipart_skip(read_result, limit - byte_size(tail), read_length, opts)
   end
 
-  defp parse_multipart_skip({:ok, tail, conn}, limit, _opts) do
-    {:ok, limit - byte_size(tail), conn}
+  defp parse_multipart_skip({:more, tail, cursor}, limit, _read_length, _opts) do
+    {:ok, limit - byte_size(tail), cursor}
+  end
+
+  defp parse_multipart_skip({:ok, tail, cursor}, limit, _read_length, _opts)
+       when limit >= byte_size(tail) do
+    {:ok, limit - byte_size(tail), cursor}
+  end
+
+  defp parse_multipart_skip({:ok, tail, cursor}, limit, _read_length, _opts) do
+    {:ok, limit - byte_size(tail), cursor}
   end
 
   ## Helpers
 
   defp multipart_type(headers) do
-    with {_, disposition} <- List.keyfind(headers, "content-disposition", 0),
-         [_, params] <- :binary.split(disposition, ";"),
-         %{"name" => name} = params <- Plug.Conn.Utils.params(params) do
-      handle_disposition(params, name, headers)
-    else
+    case List.keyfind(headers, "content-disposition", 0) do
+      {_, "form-data; name=\"" <> rest} ->
+        case fast_simple_name(rest, rest, 0) do
+          {:ok, name} -> {:binary, name}
+          :fallback -> parse_disposition_params("name=\"" <> rest, headers)
+        end
+
+      {_, disposition} ->
+        case after_semicolon(disposition) do
+          params when is_binary(params) -> parse_disposition_params(params, headers)
+          nil -> {:binary, nil}
+        end
+
+      nil ->
+        {:binary, nil}
+    end
+  end
+
+  # Fast path for the common `form-data; name="field"` with no escapes and no trailing params.
+  defp fast_simple_name(<<?\\, _::bits>>, _orig, _len), do: :fallback
+  defp fast_simple_name(<<?">>, orig, len), do: {:ok, binary_part(orig, 0, len)}
+  defp fast_simple_name(<<?", _::bits>>, _orig, _len), do: :fallback
+  defp fast_simple_name(<<_, rest::bits>>, orig, len), do: fast_simple_name(rest, orig, len + 1)
+  defp fast_simple_name(<<>>, _orig, _len), do: :fallback
+
+  defp parse_disposition_params(params, headers) do
+    case Plug.Conn.Utils.params(params) do
+      %{"name" => name} = parsed -> handle_disposition(parsed, name, headers)
       _ -> {:binary, nil}
     end
   end
+
+  defp after_semicolon(<<?;, rest::binary>>), do: rest
+  defp after_semicolon(<<_, rest::binary>>), do: after_semicolon(rest)
+  defp after_semicolon(<<>>), do: nil
 
   defp handle_disposition(params, name, headers) do
     case params do
@@ -410,14 +535,9 @@ defmodule Plug.Parsers.MULTIPART do
   # boundary, which we estimate at 30 bytes. Each header has at least
   # 3 bytes besides its name and value: ":" and "\r\n" but they are
   # represented as tuples of binaries, so count 7 words (56 bytes).
-  defp headers_size(headers) do
-    Enum.reduce(headers, 6 + 30, fn {key, value}, acc ->
-      acc + byte_size(key) + byte_size(value) + 56
-    end)
+  defp headers_size([{key, value} | tail], acc) do
+    headers_size(tail, acc + byte_size(key) + byte_size(value) + 56)
   end
 
-  defp read_part_headers(conn, {_file_limit, limit}, opts) do
-    headers_length = min(limit, Keyword.fetch!(opts, :length))
-    Plug.Conn.read_part_headers(conn, Keyword.put(opts, :length, headers_length))
-  end
+  defp headers_size([], acc), do: acc
 end
