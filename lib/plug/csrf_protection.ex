@@ -234,22 +234,62 @@ defmodule Plug.CSRFProtection do
   Gets the CSRF token for the associated URL (as a string or a URI struct).
 
   If the URL has a host, a CSRF token that is tied to that
-  host will be generated. If it is a relative path URL, a
+  host will be generated. If it is a relative URL, a
   simple token emitted with `get_csrf_token/0` will be used.
+
+  Raises `ArgumentError` if browsers may resolve the URL to a
+  different host than the one it was parsed with, such as
+  relative URLs starting with backslashes, whitespace, or
+  control characters, or URLs with a scheme but no host.
   """
+  # Browsers treat backslashes as slashes and remove tabs and
+  # line breaks, so "/\\evil.example" and "/\t/evil.example"
+  # resolve to another host. Past the second character, they
+  # can only change the path.
   def get_csrf_token_for(url) when is_binary(url) do
     case url do
       <<"/">> -> get_csrf_token()
-      <<"/", not_slash, _::binary>> when not_slash != ?/ -> get_csrf_token()
+      <<"/", c, _::binary>> when c not in ~c"/\\\t\n\r" -> get_csrf_token()
       _ -> get_csrf_token_for(URI.parse(url))
     end
   end
 
-  def get_csrf_token_for(%URI{host: nil}) do
+  def get_csrf_token_for(%URI{host: nil, scheme: nil, path: path} = uri) do
+    if unsafe_relative_path?(path) do
+      raise ArgumentError, "unsafe characters detected in URL #{inspect(URI.to_string(uri))}"
+    end
+
     get_csrf_token()
   end
 
-  def get_csrf_token_for(%URI{host: host}) do
+  # Browsers resolve "http:evil.example" to "http://evil.example"
+  # unless the current page is also http.
+  def get_csrf_token_for(%URI{host: nil} = uri) do
+    raise ArgumentError,
+          "expected a relative URL or a URL with a host, got: #{inspect(URI.to_string(uri))}"
+  end
+
+  # Browsers end the authority at a backslash, so the host in
+  # "https://evil.example\\@www.example.com" is evil.example.
+  def get_csrf_token_for(%URI{host: host, userinfo: userinfo} = uri) do
+    if is_binary(userinfo) and String.contains?(userinfo, "\\") do
+      raise ArgumentError, "unsafe characters detected in URL #{inspect(URI.to_string(uri))}"
+    end
+
+    csrf_token_for_host(host)
+  end
+
+  # Same as Phoenix' local path validation. `\n` and `\r` are matched
+  # anywhere, so tabs can only bridge a leading `/` to a second `/` via
+  # "/\t". Browsers also strip leading spaces and control characters.
+  @unsafe_path_chars ["\\", "/%09", "/\t", "\n", "\r"]
+
+  defp unsafe_relative_path?(nil), do: false
+  defp unsafe_relative_path?(<<c, _::binary>>) when c <= ?\s, do: true
+  defp unsafe_relative_path?("//" <> _), do: true
+  defp unsafe_relative_path?(path), do: String.contains?(path, @unsafe_path_chars)
+
+  defp csrf_token_for_host(host) do
     case Process.get(:plug_csrf_token_per_host) do
       %{^host => token} ->
         token
