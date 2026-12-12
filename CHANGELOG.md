@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.20.6 (2026-12-12)
+
+### Bug fixes
+
+  * [Plug.CSRFProtection] Raise in `get_csrf_token_for/1` for URLs which browsers may resolve to a different host, instead of returning a generic token
+  * [Plug.Conn] Handle escaped quotes when splitting parameters in `params/1`
+  * [Plug.Parsers.MULTIPART] Reject line breaks in multipart part header names and values
+
 ## v1.20.5 (2026-12-10)
 
 ### Security
