@@ -240,7 +240,7 @@ defmodule Plug.Static do
   defp path_status({[], [], _}, _list), do: :allowed
 
   defp path_status({full, prefix, status}, [h | _]) do
-    if h in full or (prefix != [] and match?({0, _}, :binary.match(h, prefix))) do
+    if h in full or String.starts_with?(h, prefix) do
       :allowed
     else
       status
@@ -443,28 +443,31 @@ defmodule Plug.Static do
     file_encoding(conn, path, nil, [])
   end
 
-  defp file_encoding(conn, path, _range, encodings) do
-    encoded =
-      Enum.find_value(encodings, fn {encoding, ext} ->
-        if file_info = accept_encoding?(conn, encoding) && regular_file_info(path <> ext) do
-          {encoding, file_info, path <> ext}
-        end
-      end)
+  defp file_encoding(conn, path, _range, [_ | _] = encodings) do
+    accept_encoding = get_req_header(conn, "accept-encoding")
 
-    cond do
-      not is_nil(encoded) ->
-        encoded
+    Enum.find_value(encodings, fn {encoding, ext} ->
+      if accept_encoding?(accept_encoding, encoding) do
+        encoded_path = path <> ext
+        if file_info = regular_file_info(encoded_path), do: {encoding, file_info, encoded_path}
+      end
+    end) || regular_file_encoding(path)
+  end
 
-      file_info = regular_file_info(path) ->
-        {nil, file_info, path}
+  defp file_encoding(_conn, path, _range, []) do
+    regular_file_encoding(path)
+  end
 
-      true ->
-        :error
+  defp regular_file_encoding(path) do
+    if file_info = regular_file_info(path) do
+      {nil, file_info, path}
+    else
+      :error
     end
   end
 
   defp regular_file_info(path) do
-    case :prim_file.read_file_info(path) do
+    case :prim_file.read_file_info(path, [{:time, :posix}]) do
       {:ok, file_info(type: :regular) = file_info} ->
         file_info
 
@@ -473,9 +476,10 @@ defmodule Plug.Static do
     end
   end
 
-  defp accept_encoding?(conn, encoding) do
-    encoding? = &String.contains?(&1, [encoding, "*"])
-    Enum.any?(get_req_header(conn, "accept-encoding"), encoding?)
+  defp accept_encoding?([], _encoding), do: false
+
+  defp accept_encoding?(accept_encoding, encoding) do
+    Enum.any?(accept_encoding, &(String.contains?(&1, encoding) or String.contains?(&1, "*")))
   end
 
   defp maybe_add(list, key, value, true), do: list ++ [{key, value}]
@@ -495,13 +499,13 @@ defmodule Plug.Static do
   defp subset([], actual), do: actual
   defp subset(_, _), do: []
 
-  defp invalid_path?(list) do
-    invalid_path?(list, :binary.compile_pattern(["/", "\\", ":", "\0"]))
-  end
+  defp invalid_path?([h | _]) when h in [".", "..", ""], do: true
+  defp invalid_path?([h | t]), do: invalid_segment?(h) or invalid_path?(t)
+  defp invalid_path?([]), do: false
 
-  defp invalid_path?([h | _], _match) when h in [".", "..", ""], do: true
-  defp invalid_path?([h | t], match), do: String.contains?(h, match) or invalid_path?(t, match)
-  defp invalid_path?([], _match), do: false
+  defp invalid_segment?(<<h, _::bits>>) when h in [?/, ?\\, ?:, 0], do: true
+  defp invalid_segment?(<<_, t::bits>>), do: invalid_segment?(t)
+  defp invalid_segment?(<<>>), do: false
 
   defp merge_headers(conn, {module, function, args}) do
     merge_headers(conn, apply(module, function, [conn | args]))
