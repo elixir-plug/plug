@@ -373,7 +373,7 @@ defmodule Plug.CSRFProtection do
 
   defp header_csrf_token(%Plug.Conn{req_headers: req_headers}) do
     case List.keyfind(req_headers, "x-csrf-token", 0) do
-      {"x-csrf-token", token} -> token
+      {_, token} -> token
       nil -> nil
     end
   end
@@ -442,7 +442,8 @@ defmodule Plug.CSRFProtection do
   defp cross_origin_js?(
          %Plug.Conn{method: "GET", resp_headers: resp_headers, req_headers: req_headers} = conn
        ) do
-    not skip_csrf_protection?(conn) and js_content_type?(resp_headers) and not xhr?(req_headers)
+    not skip_csrf_protection?(conn) and js_content_type?(resp_headers) and
+      not :lists.member({"x-requested-with", "XMLHttpRequest"}, req_headers)
   end
 
   defp cross_origin_js?(%Plug.Conn{}), do: false
@@ -451,10 +452,6 @@ defmodule Plug.CSRFProtection do
   defp js_content_type?([{"content-type", "application/javascript" <> _} | _]), do: true
   defp js_content_type?([_ | tail]), do: js_content_type?(tail)
   defp js_content_type?([]), do: false
-
-  defp xhr?([{"x-requested-with", "XMLHttpRequest"} | _]), do: true
-  defp xhr?([_ | tail]), do: xhr?(tail)
-  defp xhr?([]), do: false
 
   defp ensure_csrf_token(conn, session_key, csrf_token) do
     Process.delete(:plug_masked_csrf_token)
