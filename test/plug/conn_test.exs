@@ -65,6 +65,12 @@ defmodule Plug.ConnTest do
     assert conn.assigns[:hello] == nil
     conn = merge_assigns(conn, hello: :world)
     assert conn.assigns[:hello] == :world
+    conn = merge_assigns(conn, %{hello: :updated, foo: :bar})
+    assert conn.assigns == %{hello: :updated, foo: :bar}
+
+    assert_raise Protocol.UndefinedError, fn ->
+      merge_assigns(conn, URI.parse("https://example.com"))
+    end
   end
 
   test "put_status/2" do
@@ -98,6 +104,13 @@ defmodule Plug.ConnTest do
     assert conn.private[:hello] == nil
     conn = merge_private(conn, hello: :world)
     assert conn.private[:hello] == :world
+    conn = merge_private(conn, %{hello: :updated, foo: :bar})
+    assert conn.private[:hello] == :updated
+    assert conn.private[:foo] == :bar
+
+    assert_raise Protocol.UndefinedError, fn ->
+      merge_private(conn, URI.parse("https://example.com"))
+    end
   end
 
   test "scheme, host and port fields" do
@@ -615,6 +628,34 @@ defmodule Plug.ConnTest do
 
     assert_raise Plug.Conn.InvalidHeaderError, message, fn ->
       put_resp_header(conn(:get, "/foo"), "x-sample", "value\n\nBAR")
+    end
+  end
+
+  test "put_resp_header/3 validates keys and values across 7-byte chunk boundaries" do
+    conn = conn(:get, "/foo")
+    base = "abcdefghijklmnop"
+
+    for pos <- 0..15 do
+      prefix = binary_part(base, 0, pos)
+      suffix = binary_part(base, pos + 1, 15 - pos)
+
+      for bad <- [":", "\r", "\n", "\0"] do
+        assert_raise Plug.Conn.InvalidHeaderError, fn ->
+          put_resp_header(conn, prefix <> bad <> suffix, "ok")
+        end
+      end
+
+      for bad <- ["\r", "\n", "\0"] do
+        assert_raise Plug.Conn.InvalidHeaderError, fn ->
+          put_resp_header(conn, "x-sample", prefix <> bad <> suffix)
+        end
+      end
+
+      for ok_byte <- [1, 9, 15, 16, ?9, ?;, 127, 128, 255] do
+        key = prefix <> <<ok_byte>> <> suffix
+        val = prefix <> <<ok_byte>> <> suffix
+        assert get_resp_header(put_resp_header(conn, key, val), key) == [val]
+      end
     end
   end
 
