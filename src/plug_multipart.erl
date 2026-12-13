@@ -15,8 +15,8 @@
 -module(plug_multipart).
 
 %% Parsing.
--export([parse_headers/3]).
--export([parse_body/2]).
+-export([parse_headers/4]).
+-export([parse_body/3]).
 
 %% Building.
 -export([boundary/0]).
@@ -146,13 +146,13 @@ end).
 %% This function will accept input of any size, it is
 %% up to the caller to limit it if needed.
 
--spec parse_headers(binary(), binary(), non_neg_integer() | infinity)
+-spec parse_headers(binary(), binary(), binary:cp(), non_neg_integer() | infinity)
   -> more | {more, binary()}
   | {ok, headers(), binary()}
   | {done, binary()} | {error, too_large}.
 %% If the stream starts with the boundary we can make a few assumptions
 %% and quickly figure out if we got the complete list of headers.
-parse_headers(<< "--", Stream/bits >>, Boundary, MaxHeaders) ->
+parse_headers(<< "--", Stream/bits >>, Boundary, Pattern, MaxHeaders) ->
   BoundarySize = byte_size(Boundary),
   case Stream of
     %% Last boundary. Return the epilogue.
@@ -174,17 +174,17 @@ parse_headers(<< "--", Stream/bits >>, Boundary, MaxHeaders) ->
     %% Otherwise we have preamble data to skip.
     %% We still got rid of the first two misleading bytes.
     _ ->
-      skip_preamble(Stream, Boundary, MaxHeaders)
+      skip_preamble(Stream, Boundary, Pattern, MaxHeaders)
   end;
 %% Otherwise we have preamble data to skip.
-parse_headers(Stream, Boundary, MaxHeaders) ->
-  skip_preamble(Stream, Boundary, MaxHeaders).
+parse_headers(Stream, Boundary, Pattern, MaxHeaders) ->
+  skip_preamble(Stream, Boundary, Pattern, MaxHeaders).
 
 %% We need to find the boundary and a \r\n\r\n after that.
 %% Since the boundary isn't at the start, it must be right
 %% after a \r\n too.
-skip_preamble(Stream, Boundary, MaxHeaders) ->
-  case binary:match(Stream, <<"\r\n--", Boundary/bits >>) of
+skip_preamble(Stream, Boundary, Pattern, MaxHeaders) ->
+  case binary:match(Stream, Pattern) of
     %% No boundary, need more data.
     nomatch ->
       %% We can safely skip the size of the stream minus the
@@ -295,16 +295,16 @@ add_header(Name, Value, Headers) -> [{Name, Value}|Headers].
 %%
 %% The body is everything until the next boundary.
 
--spec parse_body(binary(), binary())
+-spec parse_body(binary(), binary(), binary:cp())
   -> {ok, binary()} | {ok, binary(), binary()}
   | done | {done, binary()} | {done, binary(), binary()}.
-parse_body(Stream, Boundary) ->
+parse_body(Stream, Boundary, Pattern) ->
   BoundarySize = byte_size(Boundary),
   case Stream of
     << "--", Boundary:BoundarySize/binary, _/bits >> ->
       done;
     _ ->
-      case binary:match(Stream, << "\r\n--", Boundary/bits >>) of
+      case binary:match(Stream, Pattern) of
         %% No boundary, check for a possible partial at the end.
         %% Return more or less of the body depending on the result.
         nomatch ->

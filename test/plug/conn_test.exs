@@ -1087,7 +1087,15 @@ defmodule Plug.ConnTest do
       conn(:post, "/", "")
       |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
 
-    conn = %{conn | private: Map.put(conn.private, :plug_multipart, {"deadbeef", buffer})}
+    conn = %{
+      conn
+      | private:
+          Map.put(
+            conn.private,
+            :plug_multipart,
+            {"deadbeef", :binary.compile_pattern("\r\n--deadbeef"), buffer}
+          )
+    }
 
     assert {:error, :too_large, _conn} = read_part_headers(conn, length: 1_000)
   end
@@ -1127,7 +1135,12 @@ defmodule Plug.ConnTest do
           "foo: bar\rbaz"
         ] do
       assert_raise ErlangError, ~r/invalid_header_(name|value)/, fn ->
-        :plug_multipart.parse_headers("--deadbeef\r\n#{headers}\r\n\r\n", "deadbeef", 10)
+        :plug_multipart.parse_headers(
+          "--deadbeef\r\n#{headers}\r\n\r\n",
+          "deadbeef",
+          :binary.compile_pattern("\r\n--deadbeef"),
+          10
+        )
       end
     end
   end
@@ -1136,7 +1149,12 @@ defmodule Plug.ConnTest do
   defp parse_split_headers(data, body, size) do
     {chunk, body} = String.split_at(body, size)
 
-    case :plug_multipart.parse_headers(data <> chunk, "deadbeef", 10) do
+    case :plug_multipart.parse_headers(
+           data <> chunk,
+           "deadbeef",
+           :binary.compile_pattern("\r\n--deadbeef"),
+           10
+         ) do
       :more -> parse_split_headers(data <> chunk, body, size)
       {:more, rest} -> parse_split_headers(rest, body, size)
       other -> other

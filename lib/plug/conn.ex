@@ -1263,11 +1263,11 @@ defmodule Plug.Conn do
     end
 
     case init_multipart(conn) do
-      {boundary, buffer} ->
+      {boundary, pattern, buffer} ->
         opts = opts ++ [length: 64_000, read_length: 64_000, read_timeout: 5000]
         length = Keyword.fetch!(opts, :length)
         {data, state} = read_multipart_from_buffer_or_adapter(buffer, adapter, state, opts)
-        read_part_headers(conn, data, length, boundary, adapter, state, opts, 0)
+        read_part_headers(conn, data, length, boundary, pattern, adapter, state, opts, 0)
 
       :done ->
         {:done, conn}
@@ -1276,23 +1276,26 @@ defmodule Plug.Conn do
 
   # `skipped` counts the preamble bytes discarded so far,
   # so `:length` bounds everything consumed, not only the last chunk.
-  defp read_part_headers(conn, data, length, boundary, adapter, state, opts, skipped) do
-    case :plug_multipart.parse_headers(data, boundary, Keyword.get(opts, :max_headers, 10)) do
+  defp read_part_headers(conn, data, length, boundary, pattern, adapter, state, opts, skipped) do
+    max_headers = Keyword.get(opts, :max_headers, 10)
+
+    case :plug_multipart.parse_headers(data, boundary, pattern, max_headers) do
       {:error, :too_large} ->
-        {:error, :too_large, store_multipart(conn, {boundary, data}, adapter, state)}
+        {:error, :too_large, store_multipart(conn, {boundary, pattern, data}, adapter, state)}
 
       {:ok, _headers, rest} when skipped + byte_size(data) - byte_size(rest) > length ->
-        {:error, :too_large, store_multipart(conn, {boundary, rest}, adapter, state)}
+        {:error, :too_large, store_multipart(conn, {boundary, pattern, rest}, adapter, state)}
 
       {:ok, headers, rest} ->
-        {:ok, headers, store_multipart(conn, {boundary, rest}, adapter, state)}
+        {:ok, headers, store_multipart(conn, {boundary, pattern, rest}, adapter, state)}
 
       :more ->
-        read_part_headers_more(conn, data, length, boundary, adapter, state, opts, skipped)
+        read_more_headers(conn, data, length, boundary, pattern, adapter, state, opts, skipped)
 
       {:more, rest} ->
         skipped = skipped + byte_size(data) - byte_size(rest)
-        read_part_headers_more(conn, rest, length, boundary, adapter, state, opts, skipped)
+
+        read_more_headers(conn, rest, length, boundary, pattern, adapter, state, opts, skipped)
 
       {:done, _} ->
         {:done, store_multipart(conn, :done, adapter, state)}
@@ -1326,44 +1329,44 @@ defmodule Plug.Conn do
   @spec read_part_body(t, Keyword.t()) :: {:ok, binary, t} | {:more, binary, t} | {:done, t}
   def read_part_body(%Conn{adapter: {adapter, state}} = conn, opts) do
     case init_multipart(conn) do
-      {boundary, buffer} ->
+      {boundary, pattern, buffer} ->
         # Note we will read the whole length from the socket
         # and then break it apart as necessary.
         length = Keyword.get(opts, :length, 8_000_000)
         {data, state} = read_multipart_from_buffer_or_adapter(buffer, adapter, state, opts)
-        read_part_body(conn, data, "", length, boundary, adapter, state, opts)
+        read_part_body(conn, data, "", length, boundary, pattern, adapter, state, opts)
 
       :done ->
         {:done, conn}
     end
   end
 
-  defp read_part_body(%Conn{} = conn, data, acc, length, boundary, adapter, state, _opts)
+  defp read_part_body(%Conn{} = conn, data, acc, length, boundary, pattern, adapter, state, _opts)
        when byte_size(acc) > length do
-    {:more, acc, store_multipart(conn, {boundary, data}, adapter, state)}
+    {:more, acc, store_multipart(conn, {boundary, pattern, data}, adapter, state)}
   end
 
-  defp read_part_body(%Conn{} = conn, data, acc, length, boundary, adapter, state, opts) do
-    case :plug_multipart.parse_body(data, boundary) do
+  defp read_part_body(%Conn{} = conn, data, acc, length, boundary, pattern, adapter, state, opts) do
+    case :plug_multipart.parse_body(data, boundary, pattern) do
       {:ok, body} ->
         {_, next, state} = next_multipart(adapter, state, opts)
         acc = prepend_unless_empty(acc, body)
-        read_part_body(conn, next, acc, length, boundary, adapter, state, opts)
+        read_part_body(conn, next, acc, length, boundary, pattern, adapter, state, opts)
 
       {:ok, body, rest} ->
         {_, next, state} = next_multipart(adapter, state, opts)
         next = prepend_unless_empty(rest, next)
         acc = prepend_unless_empty(acc, body)
-        read_part_body(conn, next, acc, length, boundary, adapter, state, opts)
+        read_part_body(conn, next, acc, length, boundary, pattern, adapter, state, opts)
 
       :done ->
-        {:ok, acc, store_multipart(conn, {boundary, ""}, adapter, state)}
+        {:ok, acc, store_multipart(conn, {boundary, pattern, ""}, adapter, state)}
 
       {:done, body} ->
-        {:ok, acc <> body, store_multipart(conn, {boundary, ""}, adapter, state)}
+        {:ok, acc <> body, store_multipart(conn, {boundary, pattern, ""}, adapter, state)}
 
       {:done, body, rest} ->
-        {:ok, acc <> body, store_multipart(conn, {boundary, rest}, adapter, state)}
+        {:ok, acc <> body, store_multipart(conn, {boundary, pattern, rest}, adapter, state)}
     end
   end
 
@@ -1380,7 +1383,7 @@ defmodule Plug.Conn do
     {:ok, "multipart", _, keys} = Plug.Conn.Utils.content_type(content_type)
 
     case keys do
-      %{"boundary" => boundary} -> {boundary, ""}
+      %{"boundary" => boundary} -> {boundary, :binary.compile_pattern("\r\n--" <> boundary), ""}
       %{} -> :done
     end
   end
@@ -1396,14 +1399,15 @@ defmodule Plug.Conn do
     %{put_in(conn.private[:plug_multipart], multipart) | adapter: {adapter, state}}
   end
 
-  defp read_part_headers_more(conn, data, length, boundary, adapter, state, _opts, skipped)
+  defp read_more_headers(conn, data, length, boundary, pattern, adapter, state, _opts, skipped)
        when skipped + byte_size(data) >= length do
-    {:error, :too_large, store_multipart(conn, {boundary, data}, adapter, state)}
+    {:error, :too_large, store_multipart(conn, {boundary, pattern, data}, adapter, state)}
   end
 
-  defp read_part_headers_more(conn, data, length, boundary, adapter, state, opts, skipped) do
+  defp read_more_headers(conn, data, length, boundary, pattern, adapter, state, opts, skipped) do
     {_, next, state} = next_multipart(adapter, state, opts)
-    read_part_headers(conn, data <> next, length, boundary, adapter, state, opts, skipped)
+    data = data <> next
+    read_part_headers(conn, data, length, boundary, pattern, adapter, state, opts, skipped)
   end
 
   defp read_multipart_from_buffer_or_adapter("", adapter, state, opts) do
