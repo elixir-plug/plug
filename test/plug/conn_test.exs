@@ -68,7 +68,7 @@ defmodule Plug.ConnTest do
     conn = merge_assigns(conn, %{hello: :updated, foo: :bar})
     assert conn.assigns == %{hello: :updated, foo: :bar}
 
-    assert_raise Protocol.UndefinedError, fn ->
+    assert_raise FunctionClauseError, fn ->
       merge_assigns(conn, URI.parse("https://example.com"))
     end
   end
@@ -108,7 +108,7 @@ defmodule Plug.ConnTest do
     assert conn.private[:hello] == :updated
     assert conn.private[:foo] == :bar
 
-    assert_raise Protocol.UndefinedError, fn ->
+    assert_raise FunctionClauseError, fn ->
       merge_private(conn, URI.parse("https://example.com"))
     end
   end
@@ -1164,6 +1164,18 @@ defmodule Plug.ConnTest do
     conn = put_in(conn.params, %{"a" => "z"})
     conn = fetch_query_params(conn)
     assert conn.params == %{"a" => "z", "c" => "d"}
+
+    conn = conn(:get, "/foo")
+    conn = %{conn | params: %Plug.Conn.Unfetched{aspect: :params}}
+    conn = fetch_query_params(conn)
+    assert conn.query_params == %{}
+    assert conn.params == %{}
+
+    conn = conn(:get, "/foo")
+    conn = put_in(conn.params, %{"a" => "z"})
+    conn = fetch_query_params(conn)
+    assert conn.query_params == %{}
+    assert conn.params == %{"a" => "z"}
   end
 
   test "fetch_query_params/1 with invalid utf-8" do

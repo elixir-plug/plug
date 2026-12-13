@@ -333,13 +333,13 @@ defmodule Plug.Conn do
       :world
 
   """
-  @spec merge_assigns(t, Enumerable.t()) :: t
+  @spec merge_assigns(t, Keyword.t() | map()) :: t
   def merge_assigns(%Conn{assigns: assigns} = conn, new)
       when is_map(new) and not is_struct(new) do
     %{conn | assigns: Map.merge(assigns, new)}
   end
 
-  def merge_assigns(%Conn{assigns: assigns} = conn, new) do
+  def merge_assigns(%Conn{assigns: assigns} = conn, new) when is_list(new) do
     %{conn | assigns: Enum.into(new, assigns)}
   end
 
@@ -392,13 +392,13 @@ defmodule Plug.Conn do
       :world
 
   """
-  @spec merge_private(t, Enumerable.t()) :: t
+  @spec merge_private(t, Keyword.t() | map()) :: t
   def merge_private(%Conn{private: private} = conn, new)
       when is_map(new) and not is_struct(new) do
     %{conn | private: Map.merge(private, new)}
   end
 
-  def merge_private(%Conn{private: private} = conn, new) do
+  def merge_private(%Conn{private: private} = conn, new) when is_list(new) do
     %{conn | private: Enum.into(new, private)}
   end
 
@@ -1120,14 +1120,13 @@ defmodule Plug.Conn do
   def fetch_query_params(conn, opts \\ [])
 
   def fetch_query_params(
-        %Conn{query_params: %Unfetched{}, query_string: "", params: %Unfetched{}} = conn,
+        %Conn{query_params: %Unfetched{}, query_string: "", params: params} = conn,
         []
       ) do
-    %{conn | query_params: %{}, params: %{}}
-  end
-
-  def fetch_query_params(%Conn{query_params: %Unfetched{}, query_string: ""} = conn, []) do
-    %{conn | query_params: %{}}
+    case params do
+      %Unfetched{} -> %{conn | query_params: %{}, params: %{}}
+      %{} -> %{conn | query_params: %{}}
+    end
   end
 
   def fetch_query_params(%Conn{query_params: %Unfetched{}} = conn, opts) do
@@ -1606,7 +1605,12 @@ defmodule Plug.Conn do
 
   def fetch_cookies(%Conn{req_cookies: %Unfetched{}} = conn, opts) do
     %{resp_cookies: resp_cookies, req_headers: req_headers} = conn
-    req_cookies = decode_req_cookies(req_headers, nil)
+
+    req_cookies =
+      for {"cookie", cookie} <- req_headers,
+          kv <- Plug.Conn.Cookies.decode(cookie),
+          into: %{},
+          do: kv
 
     cookies =
       if resp_cookies == %{} do
@@ -1649,18 +1653,6 @@ defmodule Plug.Conn do
 
     %{conn | cookies: cookies}
   end
-
-  defp decode_req_cookies([{"cookie", cookie} | rest], nil) do
-    decode_req_cookies(rest, Plug.Conn.Cookies.decode(cookie))
-  end
-
-  defp decode_req_cookies([{"cookie", cookie} | rest], acc) do
-    decode_req_cookies(rest, Map.merge(acc, Plug.Conn.Cookies.decode(cookie)))
-  end
-
-  defp decode_req_cookies([_ | rest], acc), do: decode_req_cookies(rest, acc)
-  defp decode_req_cookies([], nil), do: %{}
-  defp decode_req_cookies([], acc), do: acc
 
   defp verify_or_decrypt(names, req_cookies, cookies, fun) do
     names
