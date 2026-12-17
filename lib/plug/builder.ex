@@ -334,11 +334,23 @@ defmodule Plug.Builder do
     end
 
     ast =
-      Enum.reduce(pipeline, conn, fn {plug, opts, guards}, acc ->
-        {plug, opts, guards}
-        |> init_plug(init_mode)
-        |> quote_plug(init_mode, acc, env, builder_opts)
-      end)
+      case pipeline do
+        [] ->
+          conn
+
+        [last | rest] ->
+          # The last plug is tail-called, without checking its result,
+          # so this module does not stay on the stack during the request.
+          {plug_type, plug, opts, guards} = init_plug(last, init_mode)
+          plug_type == :module and init_mode == :compile and compile_dep(plug, env)
+          last = compile_guards(quote_plug_call(plug_type, plug, opts), guards)
+
+          Enum.reduce(rest, last, fn entry, acc ->
+            entry
+            |> init_plug(init_mode)
+            |> quote_plug(init_mode, acc, env, builder_opts)
+          end)
+      end
 
     {conn, ast}
   end
@@ -377,17 +389,20 @@ defmodule Plug.Builder do
   end
 
   defp quote_plug({:module, plug, opts, guards}, :compile, acc, env, builder_opts) do
-    # Elixir v1.13/1.14 do not add a compile time dependency on require,
-    # so we build the alias and expand it to simulate the behaviour.
-    parts = [:"Elixir" | Enum.map(Module.split(plug), &String.to_atom/1)]
-    alias = {:__aliases__, [line: env.line], parts}
-    _ = Macro.expand(alias, env)
-
+    compile_dep(plug, env)
     quote_plug(:module, plug, opts, guards, acc, env, builder_opts)
   end
 
   defp quote_plug({plug_type, plug, opts, guards}, _init_mode, acc, env, builder_opts) do
     quote_plug(plug_type, plug, opts, guards, acc, env, builder_opts)
+  end
+
+  # Elixir v1.13/1.14 do not add a compile time dependency on require,
+  # so we build the alias and expand it to simulate the behaviour.
+  defp compile_dep(plug, env) do
+    parts = [:"Elixir" | Enum.map(Module.split(plug), &String.to_atom/1)]
+    alias = {:__aliases__, [line: env.line], parts}
+    _ = Macro.expand(alias, env)
   end
 
   # `acc` is a series of nested plug calls in the form of plug3(plug2(plug1(conn))).

@@ -37,7 +37,9 @@ defmodule Plug.LoggerTest do
     use Plug.Builder, log_on_halt: :debug
 
     plug :halter
+    plug :noop
     defp halter(conn, _), do: halt(conn)
+    defp noop(conn, _), do: conn
   end
 
   defmodule MyDebugLevelPlug do

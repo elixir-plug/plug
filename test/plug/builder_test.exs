@@ -71,14 +71,19 @@ defmodule Plug.BuilderTest do
 
     use Plug.Builder
     plug FaultyPlug
+    plug :noop
+
+    def noop(conn, _opts), do: conn
   end
 
   defmodule FaultyFunctionPlug do
     use Plug.Builder
     plug :faulty_function
+    plug :noop
 
     # Doesn't return a Plug.Conn
     def faulty_function(_conn, _opts), do: "foo"
+    def noop(conn, _opts), do: conn
   end
 
   use ExUnit.Case, async: true
