@@ -334,13 +334,66 @@ defmodule Plug.Builder do
     end
 
     ast =
-      Enum.reduce(pipeline, conn, fn {plug, opts, guards}, acc ->
-        {plug, opts, guards}
-        |> init_plug(init_mode)
-        |> quote_plug(init_mode, acc, env, builder_opts)
-      end)
+      case pipeline do
+        [] ->
+          conn
+
+        [{plug, opts, guards} | rest] ->
+          last =
+            {plug, opts, guards}
+            |> init_plug(init_mode)
+            |> quote_last_plug(init_mode, env, builder_opts)
+
+          Enum.reduce(rest, last, fn {plug, opts, guards}, acc ->
+            {plug, opts, guards}
+            |> init_plug(init_mode)
+            |> quote_plug(init_mode, acc, env, builder_opts)
+          end)
+      end
 
     {conn, ast}
+  end
+
+  @doc false
+  def __call_last__(plug, conn, opts, log_on_halt) do
+    case plug.call(conn, opts) do
+      %Plug.Conn{halted: true} = conn ->
+        log_halt_at_runtime(log_on_halt)
+        conn
+
+      %Plug.Conn{} = conn ->
+        conn
+
+      other ->
+        raise "expected #{inspect(plug)}.call/2 to return a Plug.Conn, " <>
+                "all plugs must receive a connection (conn) and return a connection, " <>
+                "got: #{inspect(other)}"
+    end
+  end
+
+  @doc false
+  def __call_last_fun__(module, fun, conn, opts, log_on_halt) do
+    case apply(module, fun, [conn, opts]) do
+      %Plug.Conn{halted: true} = conn ->
+        log_halt_at_runtime(log_on_halt)
+        conn
+
+      %Plug.Conn{} = conn ->
+        conn
+
+      other ->
+        raise "expected #{fun}/2 to return a Plug.Conn, " <>
+                "all plugs must receive a connection (conn) and return a connection, " <>
+                "got: #{inspect(other)}"
+    end
+  end
+
+  defp log_halt_at_runtime(nil), do: :ok
+
+  defp log_halt_at_runtime({level, message}) do
+    require Logger
+    _ = Logger.log(level, message)
+    :ok
   end
 
   defp module_plug?(plug), do: match?(~c"Elixir." ++ _, Atom.to_charlist(plug))
@@ -376,13 +429,52 @@ defmodule Plug.Builder do
     Macro.escape(opts, unquote: true)
   end
 
-  defp quote_plug({:module, plug, opts, guards}, :compile, acc, env, builder_opts) do
+  defp quote_last_plug({:module, plug, opts, guards}, init_mode, env, builder_opts) do
+    expand_compile_dep(plug, init_mode, env)
+
+    halt_log = halt_log_config(:module, plug, env, builder_opts)
+
+    call =
+      quote generated: true do
+        Plug.Builder.__call_last__(unquote(plug), conn, unquote(opts), unquote(halt_log))
+      end
+
+    compile_guards(call, guards)
+  end
+
+  defp quote_last_plug({:function, plug, opts, guards} = entry, init_mode, env, builder_opts) do
+    if env.module && Module.open?(env.module) && Module.defines?(env.module, {plug, 2}, :def) do
+      halt_log = halt_log_config(:function, plug, env, builder_opts)
+
+      call =
+        quote generated: true do
+          Plug.Builder.__call_last_fun__(
+            __MODULE__,
+            unquote(plug),
+            conn,
+            unquote(opts),
+            unquote(halt_log)
+          )
+        end
+
+      compile_guards(call, guards)
+    else
+      quote_plug(entry, init_mode, quote(do: conn), env, builder_opts)
+    end
+  end
+
+  defp expand_compile_dep(plug, :compile, env) do
     # Elixir v1.13/1.14 do not add a compile time dependency on require,
     # so we build the alias and expand it to simulate the behaviour.
     parts = [:"Elixir" | Enum.map(Module.split(plug), &String.to_atom/1)]
     alias = {:__aliases__, [line: env.line], parts}
     _ = Macro.expand(alias, env)
+  end
 
+  defp expand_compile_dep(_plug, _init_mode, _env), do: :ok
+
+  defp quote_plug({:module, plug, opts, guards}, :compile, acc, env, builder_opts) do
+    expand_compile_dep(plug, :compile, env)
     quote_plug(:module, plug, opts, guards, acc, env, builder_opts)
   end
 
@@ -437,7 +529,7 @@ defmodule Plug.Builder do
     end
   end
 
-  defp log_halt(plug_type, plug, env, builder_opts) do
+  defp halt_log_config(plug_type, plug, env, builder_opts) do
     if level = builder_opts[:log_on_halt] do
       message =
         case plug_type do
@@ -445,13 +537,21 @@ defmodule Plug.Builder do
           :function -> "#{inspect(env.module)} halted in #{inspect(plug)}/2"
         end
 
-      quote do
-        require Logger
-        # Matching, to make Dialyzer happy on code executing Plug.Builder.compile/3
-        _ = Logger.unquote(level)(unquote(message))
-      end
-    else
-      nil
+      {level, message}
+    end
+  end
+
+  defp log_halt(plug_type, plug, env, builder_opts) do
+    case halt_log_config(plug_type, plug, env, builder_opts) do
+      {level, message} ->
+        quote do
+          require Logger
+          # Matching, to make Dialyzer happy on code executing Plug.Builder.compile/3
+          _ = Logger.unquote(level)(unquote(message))
+        end
+
+      nil ->
+        nil
     end
   end
 end

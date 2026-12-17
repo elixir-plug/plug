@@ -173,4 +173,167 @@ defmodule Plug.BuilderTest do
     assert CompileInit.call(%Plug.Conn{}, :plug_init).assigns.opts == {:init, :compile}
     assert RuntimeInit.call(%Plug.Conn{}, :plug_init).assigns.opts == {:init, :runtime}
   end
+
+  defmodule BlockingPlug do
+    def init(opts), do: opts
+
+    def call(conn, opts) do
+      parent = conn.assigns.parent
+      send(parent, {:entered, self(), opts})
+
+      receive do
+        {:continue, val} -> Plug.Conn.assign(conn, :resumed, val)
+      end
+    end
+  end
+
+  defmodule HaltingModulePlug do
+    def init(opts), do: opts
+    def call(conn, _opts), do: Plug.Conn.halt(conn)
+  end
+
+  test "logs halted connections for terminal module and public function plugs" do
+    defmodule TerminalHaltingModule do
+      use Plug.Builder, log_on_halt: :debug
+      plug HaltingModulePlug
+    end
+
+    defmodule TerminalHaltingFunction do
+      use Plug.Builder, log_on_halt: :debug
+      plug :stop
+      def stop(conn, _opts), do: halt(conn)
+    end
+
+    assert ExUnit.CaptureLog.capture_log(fn ->
+             assert TerminalHaltingModule.call(conn(:get, "/"), []).halted
+           end) =~ "TerminalHaltingModule halted in Plug.BuilderTest.HaltingModulePlug.call/2"
+
+    assert ExUnit.CaptureLog.capture_log(fn ->
+             assert TerminalHaltingFunction.call(conn(:get, "/"), []).halted
+           end) =~ "TerminalHaltingFunction halted in :stop/2"
+  end
+
+  test "tail-calls terminal module plug so in-flight requests do not block soft_purge across reloads" do
+    mod = Plug.BuilderTest.HotReloadModulePipeline
+
+    source = fn version ->
+      """
+      defmodule #{inspect(mod)} do
+        use Plug.Builder
+
+        plug :tag
+        plug Plug.BuilderTest.BlockingPlug, version: #{version}
+
+        def tag(conn, _opts), do: Plug.Conn.assign(conn, :pipeline_version, #{version})
+      end
+      """
+    end
+
+    assert_survives_consecutive_reloads(mod, source, fn conn ->
+      assert conn.assigns.pipeline_version == 1
+      assert conn.assigns.resumed == :done
+    end)
+  end
+
+  test "tail-calls terminal module plug in runtime init_mode across reloads" do
+    mod = Plug.BuilderTest.HotReloadRuntimePipeline
+
+    source = fn version ->
+      """
+      defmodule #{inspect(mod)} do
+        use Plug.Builder, init_mode: :runtime
+
+        plug :tag
+        plug Plug.BuilderTest.BlockingPlug, version: #{version}
+
+        def tag(conn, _opts), do: Plug.Conn.assign(conn, :pipeline_version, #{version})
+      end
+      """
+    end
+
+    assert_survives_consecutive_reloads(mod, source, fn conn ->
+      assert conn.assigns.pipeline_version == 1
+      assert conn.assigns.resumed == :done
+    end)
+  end
+
+  test "tail-calls terminal public function plug so tail-calling functions do not block soft_purge" do
+    mod = Plug.BuilderTest.HotReloadFunctionPipeline
+
+    source = fn version ->
+      """
+      defmodule #{inspect(mod)} do
+        use Plug.Builder
+
+        plug :tag
+        plug :dispatch
+
+        def tag(conn, _opts), do: Plug.Conn.assign(conn, :pipeline_version, #{version})
+        def dispatch(conn, _opts), do: Plug.BuilderTest.BlockingPlug.call(conn, version: #{version})
+      end
+      """
+    end
+
+    assert_survives_consecutive_reloads(mod, source, fn conn ->
+      assert conn.assigns.pipeline_version == 1
+      assert conn.assigns.resumed == :done
+    end)
+  end
+
+  defp assert_survives_consecutive_reloads(mod, source_fn, verify_conn) do
+    bins =
+      ExUnit.CaptureIO.capture_io(:stderr, fn ->
+        for version <- 1..3 do
+          [{^mod, bin}] = Code.compile_string(source_fn.(version))
+          send(self(), {:compiled, version, bin})
+        end
+      end)
+      |> then(fn _ ->
+        for version <- 1..3 do
+          assert_received {:compiled, ^version, bin}
+          bin
+        end
+      end)
+
+    [bin1, bin2, bin3] = bins
+
+    on_exit(fn ->
+      :code.purge(mod)
+      :code.delete(mod)
+      :code.purge(mod)
+    end)
+
+    :code.purge(mod)
+    :code.delete(mod)
+    :code.purge(mod)
+    {:module, ^mod} = :code.load_binary(mod, ~c"#{mod}.ex", bin1)
+
+    parent = self()
+
+    pid =
+      spawn_link(fn ->
+        conn =
+          conn(:get, "/")
+          |> assign(:parent, parent)
+          |> mod.call([])
+
+        send(parent, {:finished, self(), conn})
+      end)
+
+    assert_receive {:entered, ^pid, [version: 1]}
+
+    {:module, ^mod} = :code.load_binary(mod, ~c"#{mod}.ex", bin2)
+    refute :erlang.check_process_code(pid, mod)
+    assert :code.soft_purge(mod)
+    assert Process.alive?(pid)
+
+    {:module, ^mod} = :code.load_binary(mod, ~c"#{mod}.ex", bin3)
+    refute :erlang.check_process_code(pid, mod)
+    assert :code.soft_purge(mod)
+    assert Process.alive?(pid)
+
+    send(pid, {:continue, :done})
+    assert_receive {:finished, ^pid, conn}
+    verify_conn.(conn)
+  end
 end
