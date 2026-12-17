@@ -76,23 +76,7 @@ defmodule Plug.ErrorHandler do
       defoverridable call: 2
 
       def call(conn, opts) do
-        try do
-          super(conn, opts)
-        rescue
-          e in Plug.Conn.WrapperError ->
-            %{conn: conn, kind: kind, reason: reason, stack: stack} = e
-            Plug.ErrorHandler.__catch__(conn, kind, e, reason, stack, &handle_errors/2)
-        catch
-          kind, reason ->
-            Plug.ErrorHandler.__catch__(
-              conn,
-              kind,
-              reason,
-              reason,
-              __STACKTRACE__,
-              &handle_errors/2
-            )
-        end
+        Plug.ErrorHandler.__call__(__MODULE__, conn, fn -> super(conn, opts) end)
       end
     end
   end
@@ -100,7 +84,20 @@ defmodule Plug.ErrorHandler do
   @already_sent {:plug_conn, :sent}
 
   @doc false
-  def __catch__(conn, kind, reason, wrapped_reason, stack, handle_errors) do
+  def __call__(module, conn, fun) do
+    try do
+      fun.()
+    rescue
+      e in Plug.Conn.WrapperError ->
+        %{conn: conn, kind: kind, reason: reason, stack: stack} = e
+        handle_caught(conn, kind, e, reason, stack, module)
+    catch
+      kind, reason ->
+        handle_caught(conn, kind, reason, reason, __STACKTRACE__, module)
+    end
+  end
+
+  defp handle_caught(conn, kind, reason, wrapped_reason, stack, module) do
     receive do
       @already_sent ->
         send(self(), @already_sent)
@@ -110,7 +107,7 @@ defmodule Plug.ErrorHandler do
 
         conn
         |> Plug.Conn.put_status(status(kind, normalized_reason))
-        |> handle_errors.(%{kind: kind, reason: normalized_reason, stack: stack})
+        |> module.handle_errors(%{kind: kind, reason: normalized_reason, stack: stack})
     end
 
     :erlang.raise(kind, reason, stack)
