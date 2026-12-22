@@ -1,18 +1,20 @@
 # Changelog
 
-## v1.21.0-dev
+## v1.21.0 (2026-12-22)
 
 ### Backwards incompatible changes
 
 For security reasons, we are changing the defaults for parsing:
 
   * [Plug.Parsers.JSON] Lower the default `:length` from 8MB to 1MB, in line with the urlencoded parser. `:max_parse_heap_size` still applies on top of it
-  * [Plug.Parsers.MULTIPART] `:length` now limits only the parts kept in memory (parts without a filename and the headers of all parts) and its default is lowered from 8MB to 1MB. Uploaded files are limited by the new `:file_length` option. When only `:length` is given, `:file_length` defaults to it and a warning is emitted
+  * [Plug.Parsers.MULTIPART] `:length` now limits only the parts kept in memory (parts without a filename and the headers of all parts) and its default is lowered from 8MB to 1MB. Uploaded files are limited by the new `:file_length` option. When only `:length` is given, `:file_length` defaults to `:length` and a warning is emitted
+  * [Plug.Upload] Check the temporary directory uploads are written to belong to the same user running the Erlang VM. This changes how upload directories are structured (which should be transparent for most users) (CVE-2026-155471)
 
 ### Enhancements
 
+  * [Plug] Improve compatibility with hot-code swapping long running connections
   * [Plug.Conn.Status] Use the RFC 9110 reason phrases for 413, 414, and 416, keeping the previous atoms as aliases
-  * [Plug.CSRFProtection] Treat the safe, idempotent HTTP QUERY method (RFC 10008) as unprotected
+  * [Plug.CSRFProtection] Treat the safe idempotent HTTP QUERY method (RFC 10008) as unprotected
   * [Plug.Parsers] Parse request bodies for the HTTP QUERY method (RFC 10008)
   * [Plug.Parsers.MULTIPART] Add `:file_length` to limit uploaded files separately from `:length`. It defaults to 8MB, or to `:length` if only `:length` is given
   * [Plug.Router] Add the `query/3` macro for routing HTTP QUERY (RFC 10008) requests
@@ -26,9 +28,11 @@ For security reasons, we are changing the defaults for parsing:
 
 ### Optimizations
 
+  * [Plug.Conn] Optimize header validation
   * [Plug.Conn.Cookies] Avoid sub-binary allocations and backtracking when decoding cookies
   * [Plug.Conn.Query] Avoid redundant nesting checks when splitting keys
   * [Plug.Conn.Utils] Avoid per-byte binary construction and backtracking in `token/1`
+  * [Plug.HTML] Optimize HTML escaping
   * [Plug.MethodOverride] Optimize method overriding
   * [Plug.Router] Optimize path splitting
   * [Plug.Static] Optimize path validation and encoding negotiation
