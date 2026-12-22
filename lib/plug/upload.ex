@@ -26,6 +26,16 @@ defmodule Plug.Upload do
   The `:content_type` and `:filename` fields in the `Plug.Upload` struct are
   client-controlled. These values should be validated, via file content
   inspection or similar, before being trusted.
+
+  When the `:plug` application starts, it creates a directory inside
+  the system's temporary directory (see `Plug.Parsers` to configure it),
+  where uploaded files are stored. On creation, Plug verifies the directory
+  belongs to the current user and restricts its access to the current user.
+  When `PLUG_TMPDIR` is set, Plug still attempts to restrict the access, but
+  does not fail if the file system does not support it. If the directory is
+  removed while the application is running, requests running concurrently
+  may recreate the directory without enforcing the UID. If this is a concern,
+  set `PLUG_TMPDIR` to a directory only the current user can access.
   """
 
   use GenServer
@@ -131,9 +141,9 @@ defmodule Plug.Upload do
   end
 
   defp generate_tmp_dir() do
-    {tmp_roots, suffix} = :persistent_term.get(__MODULE__)
+    tmp_roots = :persistent_term.get(__MODULE__)
     sec = System.system_time(:second) |> div(1024 * 1024)
-    subdir = "/plug-" <> i(sec) <> "-" <> suffix
+    subdir = "/plug-" <> i(sec)
 
     if tmp = Enum.find_value(tmp_roots, &make_tmp_dir(&1 <> subdir)) do
       {:ok, tmp}
@@ -142,9 +152,13 @@ defmodule Plug.Upload do
     end
   end
 
+  # The tmp root is usually there, so we only need to create the
+  # subdirectory. If the root was removed, we create it again.
   defp make_tmp_dir(path) do
-    case File.mkdir_p(path) do
+    case :file.make_dir(path) do
       :ok -> path
+      {:error, :eexist} -> path
+      {:error, :enoent} -> if File.mkdir_p(path) == :ok, do: path
       {:error, _} -> nil
     end
   end

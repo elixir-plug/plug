@@ -40,6 +40,12 @@ defmodule Plug.UploadTest do
     end
   end
 
+  test "upload directory is private to the current user" do
+    {:ok, path} = Plug.Upload.random_file("sample")
+    root = path |> Path.dirname() |> Path.dirname()
+    assert Bitwise.band(File.stat!(root).mode, 0o777) == 0o700
+  end
+
   test "terminate removes all files" do
     {:ok, path} = Plug.Upload.random_file("sample")
     :ok = Plug.Upload.Terminator.terminate(:shutdown, [])
