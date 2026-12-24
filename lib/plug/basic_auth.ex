@@ -121,7 +121,10 @@ defmodule Plug.BasicAuth do
   """
   @spec parse_basic_auth(Plug.Conn.t()) :: {user :: String.t(), password :: String.t()} | :error
   def parse_basic_auth(%Plug.Conn{} = conn) do
-    with ["Basic " <> encoded_user_and_pass] <- get_req_header(conn, "authorization"),
+    with [<<scheme::binary-size(5), ?\s, encoded_user_and_pass::binary>>] <-
+           get_req_header(conn, "authorization"),
+         # The authentication scheme is case-insensitive (RFC 9110, section 11.1)
+         true <- String.downcase(scheme, :ascii) == "basic",
          {:ok, decoded_user_and_pass} <- Base.decode64(encoded_user_and_pass),
          [user, pass] <- :binary.split(decoded_user_and_pass, ":") do
       {user, pass}
