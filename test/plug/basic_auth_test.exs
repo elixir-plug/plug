@@ -78,6 +78,14 @@ defmodule Plug.BasicAuthTest do
              |> put_req_header("authorization", encode_basic_auth("hello", "long:world"))
              |> parse_basic_auth() == {"hello", "long:world"}
     end
+
+    test "accepts the scheme in any case" do
+      for scheme <- ["basic", "BASIC", "bAsIc"] do
+        assert conn(:get, "/")
+               |> put_req_header("authorization", "#{scheme} #{Base.encode64("hello:world")}")
+               |> parse_basic_auth() == {"hello", "world"}
+      end
+    end
   end
 
   describe "request_basic_auth" do
